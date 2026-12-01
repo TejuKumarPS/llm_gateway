@@ -43,5 +43,31 @@ services:
       timeout: 3s
       retries: 5
 
+  mock-llm:
+    build:
+      context: .
+      dockerfile: mock_llm/Dockerfile
+    ports:
+      - "8001:8001"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MOCK_LATENCY_MS: ${MOCK_LATENCY_MS:-0}
+      MOCK_ERROR_RATE: ${MOCK_ERROR_RATE:-0.0}
+      MOCK_ERROR_STATUS_CODE: ${MOCK_ERROR_STATUS_CODE:-500}
+      MOCK_OUTPUT_TOKENS: ${MOCK_OUTPUT_TOKENS:-32}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz')",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
 volumes:
   pgdata:

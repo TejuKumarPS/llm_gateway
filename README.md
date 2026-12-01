@@ -15,10 +15,16 @@ cp .env.example .env
 # 2. Start all services
 docker compose up --build
 
-# 3. Health check
+# 3. Health checks
 curl http://localhost:8000/healthz
 # → {"status": "ok"}
+curl http://localhost:8001/healthz
+# → {"status": "ok"} (mock LLM server)
 ```
+
+### Mock LLM server (`mock_llm/`)
+
+Standalone OpenAI-compatible mock server on port `8001` (`POST /v1/chat/completions`, non-streaming), configured via `MOCK_LATENCY_MS`, `MOCK_ERROR_RATE`, `MOCK_ERROR_STATUS_CODE`, and `MOCK_OUTPUT_TOKENS`.
 
 ## Project structure
 
