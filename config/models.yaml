@@ -1,2 +1,17 @@
-# Placeholder – model aliases will be defined here in later steps.
-aliases: {}
+# Model aliases and ordered upstream candidate chains.
+# See docs/PROJECT_SPEC.md section 12.
+
+aliases:
+  fast:
+    candidates:
+      - provider: mock
+        model: mock-small
+  strong:
+    candidates:
+      - provider: mock
+        model: mock-large
+  auto:
+    router: rules
+    tiers:
+      cheap: fast
+      strong: strong

@@ -1,0 +1,104 @@
+"""Application configuration and models.yaml loader."""
+
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Typed gateway settings loaded from environment variables and `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Core services
+    database_url: str = Field(
+        default="postgresql+asyncpg://postgres:postgres@postgres:5432/llm_gateway",
+        repr=False,
+    )
+    redis_url: str = Field(default="redis://redis:6379/0", repr=False)
+    admin_token: str = Field(default="change-me-to-a-random-secret", repr=False)
+
+    # Provider credentials & base URLs
+    mock_base_url: str = "http://mock-llm:8001"
+    provider_openai_api_key: str | None = Field(default=None, repr=False)
+    provider_openai_base_url: str = "https://api.openai.com/v1"
+    provider_groq_api_key: str | None = Field(default=None, repr=False)
+    provider_groq_base_url: str = "https://api.groq.com/openai/v1"
+
+    # Logging & request limits
+    log_prompts: bool = False
+    log_level: str = "INFO"
+    max_request_body_bytes: int = Field(default=1_048_576, ge=1)
+
+    # Caching
+    semantic_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
+    cache_ttl_seconds: int = Field(default=86400, ge=1)
+    cache_max_temperature: float = Field(default=0.3, ge=0.0, le=2.0)
+
+    # Config paths
+    models_config_path: Path = Path("config/models.yaml")
+
+
+class CandidateConfig(BaseModel):
+    """Single upstream (provider, model) candidate for an alias."""
+
+    provider: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    base_url: str | None = None
+
+
+class AliasConfig(BaseModel):
+    """Model alias definition: either an ordered candidate chain or a routed alias."""
+
+    candidates: list[CandidateConfig] = Field(default_factory=list)
+    router: str | None = None
+    tiers: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_target(self) -> "AliasConfig":
+        """Ensure an alias defines either candidates or a router with tiers."""
+        has_candidates = len(self.candidates) > 0
+        has_router = bool(self.router) and len(self.tiers) > 0
+        if not has_candidates and not has_router:
+            raise ValueError(
+                "Alias must define either non-empty 'candidates' or both 'router' and 'tiers'."
+            )
+        return self
+
+
+class ModelsConfig(BaseModel):
+    """Validated representation of `config/models.yaml`."""
+
+    aliases: dict[str, AliasConfig] = Field(default_factory=dict)
+
+    def get_alias(self, name: str) -> AliasConfig | None:
+        """Return the configuration for a model alias, or None if unknown."""
+        return self.aliases.get(name)
+
+    def list_aliases(self) -> list[str]:
+        """Return configured alias names in definition order."""
+        return list(self.aliases.keys())
+
+
+def load_models_config(path: Path | str) -> ModelsConfig:
+    """Load and validate model aliases from a YAML file."""
+    config_path = Path(path)
+    if not config_path.exists():
+        raise FileNotFoundError(f"Models configuration file not found: {config_path}")
+
+    with config_path.open("r", encoding="utf-8") as handle:
+        raw: Any = yaml.safe_load(handle)
+
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected mapping at root of {config_path}, got {type(raw).__name__}")
+
+    return ModelsConfig.model_validate(raw)
