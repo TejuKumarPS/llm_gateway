@@ -24,7 +24,7 @@ curl http://localhost:8001/healthz
 
 ### Mock LLM server (`mock_llm/`)
 
-Standalone OpenAI-compatible mock server on port `8001` (`POST /v1/chat/completions`, non-streaming), configured via `MOCK_LATENCY_MS`, `MOCK_ERROR_RATE`, `MOCK_ERROR_STATUS_CODE`, and `MOCK_OUTPUT_TOKENS`.
+Standalone OpenAI-compatible mock server on port `8001` (`POST /v1/chat/completions`, both non-streaming JSON and SSE streaming with `stream: true`), configured via `MOCK_LATENCY_MS`, `MOCK_TOKEN_DELAY_MS`, `MOCK_ERROR_RATE`, `MOCK_ERROR_STATUS_CODE`, and `MOCK_OUTPUT_TOKENS`.
 
 ## Project structure
 

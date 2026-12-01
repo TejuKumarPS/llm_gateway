@@ -1,13 +1,15 @@
 """Mock OpenAI-compatible LLM server for repeatable testing and benchmarking."""
 
 import asyncio
+import json
 import random
 import time
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from mock_llm.config import MockSettings
@@ -43,6 +45,7 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     stream: bool = False
+    stream_options: dict[str, Any] | None = None
 
 
 def _estimate_prompt_tokens(messages: list[ChatMessage]) -> int:
@@ -58,10 +61,114 @@ def _estimate_prompt_tokens(messages: list[ChatMessage]) -> int:
     return max(1, total)
 
 
-def _build_completion_text(token_count: int) -> str:
-    """Generate deterministic mock text with `token_count` whitespace-delimited tokens."""
+def _build_completion_tokens(token_count: int) -> list[str]:
+    """Generate deterministic mock tokens."""
     vocab_len = len(_VOCAB)
-    return " ".join(_VOCAB[i % vocab_len] for i in range(token_count))
+    return [_VOCAB[i % vocab_len] for i in range(token_count)]
+
+
+def _plan_completion(
+    payload: ChatCompletionRequest, cfg: MockSettings
+) -> tuple[str, int, int, list[str], str]:
+    """Compute ID, timestamp, token counts, tokens, and finish_reason for a request."""
+    if payload.max_tokens is not None and payload.max_tokens < cfg.output_tokens:
+        completion_tokens = payload.max_tokens
+        finish_reason = "length"
+    else:
+        completion_tokens = cfg.output_tokens
+        finish_reason = "stop"
+
+    completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    created = int(time.time())
+    prompt_tokens = _estimate_prompt_tokens(payload.messages)
+    tokens = _build_completion_tokens(completion_tokens)
+    return completion_id, created, prompt_tokens, tokens, finish_reason
+
+
+def _format_sse(data: dict[str, Any]) -> str:
+    """Serialize a chunk dictionary as a Server-Sent Events frame."""
+    return f"data: {json.dumps(data)}\n\n"
+
+
+def _make_chunk(
+    completion_id: str,
+    created: int,
+    model: str,
+    choices: list[dict[str, Any]],
+    usage: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Build an OpenAI-compatible chat.completion.chunk payload."""
+    chunk: dict[str, Any] = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": choices,
+    }
+    if usage is not None:
+        chunk["usage"] = usage
+    return chunk
+
+
+async def _stream_completion(
+    completion_id: str,
+    created: int,
+    model: str,
+    prompt_tokens: int,
+    tokens: list[str],
+    finish_reason: str,
+    include_usage: bool,
+    token_delay_ms: float = 0.0,
+) -> AsyncIterator[str]:
+    """Yield OpenAI SSE chunks followed by `data: [DONE]`."""
+    yield _format_sse(
+        _make_chunk(
+            completion_id,
+            created,
+            model,
+            [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+        )
+    )
+
+    for idx, token in enumerate(tokens):
+        if token_delay_ms > 0:
+            await asyncio.sleep(token_delay_ms / 1000.0)
+        piece = token if idx == 0 else f" {token}"
+        yield _format_sse(
+            _make_chunk(
+                completion_id,
+                created,
+                model,
+                [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+            )
+        )
+
+    yield _format_sse(
+        _make_chunk(
+            completion_id,
+            created,
+            model,
+            [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+        )
+    )
+
+    if include_usage:
+        completion_tokens = len(tokens)
+        yield _format_sse(
+            _make_chunk(
+                completion_id,
+                created,
+                model,
+                [],
+                usage={
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+            )
+        )
+
+    yield "data: [DONE]\n\n"
 
 
 def create_app(settings: MockSettings | None = None) -> FastAPI:
@@ -76,21 +183,8 @@ def create_app(settings: MockSettings | None = None) -> FastAPI:
     @app.post("/v1/chat/completions")
     async def chat_completions(
         payload: ChatCompletionRequest, request: Request
-    ) -> JSONResponse:
+    ) -> Response:
         cfg: MockSettings = request.app.state.settings
-
-        if payload.stream:
-            return JSONResponse(
-                status_code=501,
-                content={
-                    "error": {
-                        "message": "Streaming is not implemented yet",
-                        "type": "server_error",
-                        "code": "not_implemented",
-                        "param": "stream",
-                    }
-                },
-            )
 
         if cfg.latency_ms > 0:
             await asyncio.sleep(cfg.latency_ms / 1000.0)
@@ -108,29 +202,41 @@ def create_app(settings: MockSettings | None = None) -> FastAPI:
                 },
             )
 
-        if payload.max_tokens is not None and payload.max_tokens < cfg.output_tokens:
-            completion_tokens = payload.max_tokens
-            finish_reason = "length"
-        else:
-            completion_tokens = cfg.output_tokens
-            finish_reason = "stop"
+        completion_id, created, prompt_tokens, tokens, finish_reason = _plan_completion(
+            payload, cfg
+        )
 
-        prompt_tokens = _estimate_prompt_tokens(payload.messages)
-        content = _build_completion_text(completion_tokens)
+        if payload.stream:
+            include_usage = bool((payload.stream_options or {}).get("include_usage", False))
+            return StreamingResponse(
+                _stream_completion(
+                    completion_id=completion_id,
+                    created=created,
+                    model=payload.model,
+                    prompt_tokens=prompt_tokens,
+                    tokens=tokens,
+                    finish_reason=finish_reason,
+                    include_usage=include_usage,
+                    token_delay_ms=cfg.token_delay_ms,
+                ),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache"},
+            )
 
+        completion_tokens = len(tokens)
         return JSONResponse(
             status_code=200,
             content={
-                "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+                "id": completion_id,
                 "object": "chat.completion",
-                "created": int(time.time()),
+                "created": created,
                 "model": payload.model,
                 "choices": [
                     {
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": content,
+                            "content": " ".join(tokens),
                         },
                         "finish_reason": finish_reason,
                     }
