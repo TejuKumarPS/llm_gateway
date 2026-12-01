@@ -1,0 +1,41 @@
+# LLM Gateway
+
+A reverse-proxy gateway for LLM providers that adds caching, rate limiting, reliability and observability to LLM API calls.
+
+## Status
+
+🚧 **Under active development** – see [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) for the full specification.
+
+## Quick start
+
+```bash
+# 1. Copy the example env file and edit as needed
+cp .env.example .env
+
+# 2. Start all services
+docker compose up --build
+
+# 3. Health check
+curl http://localhost:8000/healthz
+# → {"status": "ok"}
+```
+
+## Project structure
+
+```
+app/           # FastAPI gateway service
+  api/         # Route handlers (health, chat, models, admin)
+  core/        # Config, auth, error handling, logging
+  pipeline/    # Rate limiter, cache, router, circuit breaker
+  providers/   # Provider adapter interface and implementations
+  db/          # SQLAlchemy models, session, Alembic migrations
+mock_llm/      # Standalone mock LLM provider service
+config/        # models.yaml, routing.yaml, pricing.yaml
+bench/         # Benchmark and load-test tooling, results
+tests/         # Unit, integration and contract tests
+docs/          # Spec, architecture, decisions log
+```
+
+## License
+
+MIT
