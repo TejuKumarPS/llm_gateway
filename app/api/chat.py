@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.config import CandidateConfig, ModelsConfig, Settings
@@ -17,6 +17,7 @@ from app.core.errors import (
     PayloadTooLargeError,
     UpstreamError,
 )
+from app.pipeline.streaming import stream_upstream_sse
 from app.providers import ProviderError, build_provider
 
 router = APIRouter(tags=["chat"])
@@ -121,21 +122,13 @@ def _map_provider_error(exc: ProviderError) -> GatewayError:
 
 
 @router.post("/v1/chat/completions")
-async def chat_completions(request: Request) -> JSONResponse:
-    """Proxy a non-streaming OpenAI chat completion request to the resolved provider."""
+async def chat_completions(request: Request) -> Response:
+    """Proxy a streaming or non-streaming chat completion request to the resolved provider."""
     settings: Settings = request.app.state.settings
     models_config: ModelsConfig = request.app.state.models_config
     http_client: httpx.AsyncClient = request.app.state.http_client
 
     payload = await _parse_chat_request(request, settings.max_request_body_bytes)
-
-    if payload.stream:
-        raise BadRequestError(
-            "Streaming is not supported yet",
-            code="unsupported_stream",
-            param="stream",
-        )
-
     candidate = _resolve_candidate(payload.model, models_config)
     provider = build_provider(
         candidate.provider,
@@ -146,17 +139,33 @@ async def chat_completions(request: Request) -> JSONResponse:
 
     upstream_payload = payload.model_dump(exclude_unset=True)
     upstream_payload["model"] = candidate.model
+    gateway_headers = {
+        "X-GW-Provider": candidate.provider,
+        "X-GW-Model": candidate.model,
+    }
+
+    if payload.stream:
+        try:
+            upstream_stream = await provider.stream_chat_completion(upstream_payload)
+        except ProviderError as exc:
+            raise _map_provider_error(exc) from exc
+
+        raw_messages = [msg.model_dump() for msg in payload.messages]
+        return StreamingResponse(
+            stream_upstream_sse(
+                request=request,
+                upstream=upstream_stream,
+                messages_payload=raw_messages,
+                provider_name=candidate.provider,
+                model_name=candidate.model,
+            ),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", **gateway_headers},
+        )
 
     try:
         result = await provider.chat_completion(upstream_payload)
     except ProviderError as exc:
         raise _map_provider_error(exc) from exc
 
-    return JSONResponse(
-        status_code=200,
-        content=result,
-        headers={
-            "X-GW-Provider": candidate.provider,
-            "X-GW-Model": candidate.model,
-        },
-    )
+    return JSONResponse(status_code=200, content=result, headers=gateway_headers)

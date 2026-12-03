@@ -4,7 +4,7 @@ import httpx
 
 from app.core.config import Settings
 from app.core.errors import BadRequestError, UpstreamError
-from app.providers.base import BaseProvider, ProviderError
+from app.providers.base import BaseProvider, ProviderError, UpstreamStream
 from app.providers.mock import MockProvider
 from app.providers.openai_compat import OpenAICompatProvider
 
@@ -13,6 +13,7 @@ __all__ = [
     "MockProvider",
     "OpenAICompatProvider",
     "ProviderError",
+    "UpstreamStream",
     "build_provider",
 ]
 

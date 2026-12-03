@@ -26,7 +26,7 @@ curl http://localhost:8001/healthz
 
 - `GET /healthz` — liveness check
 - `GET /v1/models` — list configured model aliases in OpenAI format (`config/models.yaml`)
-- `POST /v1/chat/completions` — non-streaming proxy pass-through to configured providers (`mock`, OpenAI-compatible)
+- `POST /v1/chat/completions` — streaming SSE and non-streaming proxy pass-through to configured providers (`mock`, OpenAI-compatible)
 
 ### Mock LLM server (`mock_llm/`)
 

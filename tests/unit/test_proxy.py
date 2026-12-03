@@ -178,17 +178,6 @@ async def test_proxy_error_cases() -> None:
             assert empty_msgs.status_code == 400
             assert empty_msgs.json()["error"]["type"] == "invalid_request_error"
 
-            stream_req = client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": "fast",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "stream": True,
-                },
-            )
-            assert stream_req.status_code == 400
-            assert stream_req.json()["error"]["code"] == "unsupported_stream"
-
             too_large = client.post(
                 "/v1/chat/completions",
                 json={

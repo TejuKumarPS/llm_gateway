@@ -1,6 +1,7 @@
-"""Provider adapter interface and provider-level error type."""
+"""Provider adapter interface, stream handle, and provider-level error type."""
 
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from typing import Any
 
 
@@ -24,6 +25,18 @@ class ProviderError(Exception):
         self.upstream_error = upstream_error
 
 
+class UpstreamStream(ABC):
+    """Handle to an open upstream byte stream that can be iterated and closed."""
+
+    @abstractmethod
+    def iter_bytes(self) -> AsyncIterator[bytes]:
+        """Yield response byte chunks as they arrive from the upstream provider."""
+
+    @abstractmethod
+    async def aclose(self) -> None:
+        """Close and cancel the underlying upstream HTTP stream."""
+
+
 class BaseProvider(ABC):
     """Abstract interface all LLM provider adapters implement."""
 
@@ -34,3 +47,9 @@ class BaseProvider(ABC):
         self, payload: dict[str, Any], *, timeout: float | None = None
     ) -> dict[str, Any]:
         """Send a non-streaming chat completion request and return the OpenAI-shaped JSON dict."""
+
+    @abstractmethod
+    async def stream_chat_completion(
+        self, payload: dict[str, Any], *, timeout: float | None = None
+    ) -> UpstreamStream:
+        """Open a streaming chat completion request and return an `UpstreamStream`."""

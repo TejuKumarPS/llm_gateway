@@ -13,6 +13,7 @@ from app.core.config import ModelsConfig, Settings, load_models_config
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import RequestIDMiddleware
+from app.core.tokens import count_text_tokens
 
 
 def create_app(
@@ -32,6 +33,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        count_text_tokens("warmup")
         owns_client = http_client is None
         client = (
             http_client
