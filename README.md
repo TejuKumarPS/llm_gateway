@@ -33,6 +33,24 @@ curl http://localhost:8001/healthz
 
 Standalone OpenAI-compatible mock server on port `8001` (`POST /v1/chat/completions`, both non-streaming JSON and SSE streaming with `stream: true`), configured via `MOCK_LATENCY_MS`, `MOCK_TOKEN_DELAY_MS`, `MOCK_ERROR_RATE`, `MOCK_ERROR_STATUS_CODE`, and `MOCK_OUTPUT_TOKENS`.
 
+## Testing & CI
+
+Install development dependencies (including the official `openai` SDK for contract tests):
+
+```bash
+pip install -r requirements-dev.txt
+```
+
+Run linting, migrations, and the full test suite (unit, OpenAI SDK contract, and Postgres/Redis integration tests):
+
+```bash
+ruff check .
+alembic upgrade head
+pytest -v -rs
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs `ruff check .`, `alembic upgrade head`, and `pytest` against Postgres 16 (`5433:5432`) and Redis Stack (`6379:6379`) service containers on every push and pull request to `main`.
+
 ## Project structure
 
 ```
