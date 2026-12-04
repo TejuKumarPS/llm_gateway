@@ -31,7 +31,7 @@ class CreateKeyRequest(BaseModel):
 
     name: str = Field(min_length=1, max_length=128)
     rpm_limit: int = Field(default=60, ge=0)
-    tpm_limit: int = Field(default=100_000, ge=1)
+    tpm_limit: int = Field(default=100_000, ge=0)
     daily_budget_usd: float | None = Field(default=None, gt=0)
     cache_namespace: str | None = Field(default=None, min_length=1, max_length=128)
 
@@ -41,7 +41,7 @@ class UpdateKeyRequest(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=128)
     rpm_limit: int | None = Field(default=None, ge=0)
-    tpm_limit: int | None = Field(default=None, ge=1)
+    tpm_limit: int | None = Field(default=None, ge=0)
     daily_budget_usd: float | None = Field(default=None, gt=0)
     cache_namespace: str | None = Field(default=None, min_length=1, max_length=128)
     is_active: bool | None = None

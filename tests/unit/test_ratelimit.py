@@ -17,49 +17,123 @@ from app.core.redis_backoff import RedisBackoff
 from app.db.models import APIKey
 from app.db.session import get_db_session
 from app.main import create_app
-from app.pipeline.ratelimit import FailOpenCounter, RPMRateLimiter, rpm_bucket_key
+from app.pipeline.ratelimit import (
+    ADMIT_RPM_TPM_LUA,
+    TPM_REFUND_LUA,
+    FailOpenCounter,
+    RPMRateLimiter,
+    rpm_bucket_key,
+    tpm_bucket_key,
+)
 from mock_llm.config import MockSettings
 from mock_llm.main import create_app as create_mock_app
 from tests.unit.test_auth import FakeSessionFactory
 
 
 class _InMemoryBucketRedis:
-    """Deterministic in-memory stand-in matching the RPM Lua script contract."""
+    """Deterministic in-memory stand-in matching RPM, combined admit, and TPM refund Lua scripts."""
 
     def __init__(self, *, now_ms: int = 1_700_000_000_000) -> None:
         self.now_ms = now_ms
         self.buckets: dict[str, tuple[float, int]] = {}
         self.last_ttl: int | None = None
 
-    async def eval(
-        self,
-        _script: str,
-        _numkeys: int,
-        key: str,
-        capacity: int,
-        cost: int,
-        window_ms: int,
-        ttl_seconds: int,
-    ) -> list[int]:
-        self.last_ttl = int(ttl_seconds)
-        cap = float(capacity)
+    def _refill(self, key: str, cap: float, window_ms: int) -> tuple[float, float]:
         rate = cap / float(window_ms)
         tokens, last_ms = self.buckets.get(key, (cap, self.now_ms))
         elapsed = max(0, self.now_ms - last_ms)
-        tokens = min(cap, tokens + elapsed * rate)
+        return min(cap, tokens + elapsed * rate), rate
 
+    def _reset_epoch(self, cap: float, tokens: float, rate: float) -> int:
+        reset_after_ms = max(0, int(-(-(cap - tokens) // rate)))
+        return int(-(-(self.now_ms + reset_after_ms) // 1000))
+
+    async def eval(
+        self,
+        script: str,
+        numkeys: int,
+        *args: Any,
+    ) -> list[int]:
+        if script == ADMIT_RPM_TPM_LUA and int(numkeys) == 2:
+            rpm_key, tpm_key = str(args[0]), str(args[1])
+            rpm_cap, rpm_cost = int(args[2]), int(args[3])
+            tpm_cap, tpm_cost = int(args[4]), int(args[5])
+            window_ms, ttl_seconds = int(args[6]), int(args[7])
+            self.last_ttl = ttl_seconds
+
+            rpm_tokens, rpm_rate = (
+                self._refill(rpm_key, float(rpm_cap), window_ms) if rpm_cap > 0 else (0.0, 0.0)
+            )
+            tpm_tokens, tpm_rate = (
+                self._refill(tpm_key, float(tpm_cap), window_ms) if tpm_cap > 0 else (0.0, 0.0)
+            )
+
+            rpm_ok = rpm_cap <= 0 or rpm_cost <= 0 or rpm_tokens >= rpm_cost
+            tpm_ok = tpm_cap <= 0 or tpm_cost <= 0 or tpm_tokens >= tpm_cost
+            allowed = 1 if (rpm_ok and tpm_ok) else 0
+            rejected_by = 0
+            rpm_retry_ms = 0
+            tpm_retry_ms = 0
+
+            if allowed:
+                if rpm_cap > 0 and rpm_cost > 0:
+                    rpm_tokens -= rpm_cost
+                    self.buckets[rpm_key] = (rpm_tokens, self.now_ms)
+                if tpm_cap > 0 and tpm_cost > 0:
+                    tpm_tokens -= tpm_cost
+                    self.buckets[tpm_key] = (tpm_tokens, self.now_ms)
+            else:
+                if not rpm_ok and not tpm_ok:
+                    rejected_by = 3
+                elif not rpm_ok:
+                    rejected_by = 1
+                else:
+                    rejected_by = 2
+                if not rpm_ok:
+                    rpm_retry_ms = int(-(-(rpm_cost - rpm_tokens) // rpm_rate))
+                if not tpm_ok:
+                    tpm_retry_ms = int(-(-(tpm_cost - tpm_tokens) // tpm_rate))
+
+            rpm_rem = max(0, int(rpm_tokens)) if rpm_cap > 0 else 0
+            rpm_rst = self._reset_epoch(float(rpm_cap), rpm_tokens, rpm_rate) if rpm_cap > 0 else 0
+            tpm_rem = max(0, int(tpm_tokens)) if tpm_cap > 0 else 0
+            tpm_rst = self._reset_epoch(float(tpm_cap), tpm_tokens, tpm_rate) if tpm_cap > 0 else 0
+            return [
+                allowed,
+                rpm_rem,
+                rpm_retry_ms,
+                rpm_rst,
+                tpm_rem,
+                tpm_retry_ms,
+                tpm_rst,
+                rejected_by,
+            ]
+
+        if script == TPM_REFUND_LUA:
+            key = str(args[0])
+            cap, delta = float(args[1]), float(args[2])
+            window_ms, ttl_seconds = int(args[3]), int(args[4])
+            self.last_ttl = ttl_seconds
+            tokens, rate = self._refill(key, cap, window_ms)
+            tokens = min(cap, max(0.0, tokens + delta))
+            self.buckets[key] = (tokens, self.now_ms)
+            return [max(0, int(tokens)), self._reset_epoch(cap, tokens, rate)]
+
+        # Single-bucket RPM_TOKEN_BUCKET_LUA fallback
+        key = str(args[0])
+        cap, cost = float(args[1]), float(args[2])
+        window_ms, ttl_seconds = int(args[3]), int(args[4])
+        self.last_ttl = ttl_seconds
+        tokens, rate = self._refill(key, cap, window_ms)
         allowed = 0
         retry_after_ms = 0
         if tokens >= cost:
             allowed = 1
             tokens -= cost
         else:
-            retry_after_ms = int(-(-(cost - tokens) // rate))  # ceil
-
+            retry_after_ms = int(-(-(cost - tokens) // rate))
         self.buckets[key] = (tokens, self.now_ms)
-        reset_after_ms = max(0, int(-(-(cap - tokens) // rate)))
-        reset_epoch = int(-(-(self.now_ms + reset_after_ms) // 1000))
-        return [allowed, max(0, int(tokens)), retry_after_ms, reset_epoch]
+        return [allowed, max(0, int(tokens)), retry_after_ms, self._reset_epoch(cap, tokens, rate)]
 
     async def delete(self, *_keys: str) -> int:
         return 0
@@ -325,16 +399,12 @@ class _FlakyRedis:
         self,
         script: str,
         numkeys: int,
-        key: str,
-        capacity: int,
-        cost: int,
-        window_ms: int,
-        ttl_seconds: int,
+        *args: Any,
     ) -> list[int]:
         self.eval_calls += 1
         if self.fail:
             raise RedisConnectionError("Redis down")
-        return await self.bucket.eval(script, numkeys, key, capacity, cost, window_ms, ttl_seconds)
+        return await self.bucket.eval(script, numkeys, *args)
 
     async def aclose(self) -> None:
         return None
@@ -444,8 +514,104 @@ async def test_shared_redis_backoff_across_auth_cache_and_rate_limiter() -> None
             assert resp3.status_code == 200
             assert flaky.get_calls == 2
             assert flaky.set_calls == 1
-            assert flaky.eval_calls == 1
+            # 1 eval for admission + 1 eval for TPM refund after completion
+            assert flaky.eval_calls == 2
             assert resp3.headers["X-RateLimit-Limit"] == "10"
             assert resp3.headers["X-RateLimit-Remaining"] == "9"
+    finally:
+        await http_client.aclose()
+
+
+async def test_tpm_rejection_does_not_consume_rpm_and_uses_default_max_tokens() -> None:
+    fake_redis = _InMemoryBucketRedis(now_ms=1_700_000_000_000)
+    key = AuthenticatedKey(
+        id=uuid.UUID("00000000-0000-0000-0000-000000000101"),
+        name="tpm-test",
+        key_prefix="gw_live_tpm",
+        rpm_limit=5,
+        tpm_limit=100,
+        daily_budget_usd=None,
+        cache_namespace="tpm-test",
+        is_active=True,
+    )
+    mock_app = create_mock_app(MockSettings(output_tokens=4))
+    http_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock_app))
+    app = create_app(
+        settings=Settings(
+            _env_file=None,
+            admin_token="rl-admin-secret-token",
+            default_max_tokens=150,
+        ),
+        http_client=http_client,
+        redis_client=fake_redis,  # type: ignore[arg-type]
+    )
+    app.dependency_overrides[require_api_key] = lambda: key
+
+    try:
+        with TestClient(app) as client:
+            # 1. Request omits max_tokens -> default_max_tokens=150 > tpm_limit=100 -> 429
+            rejected = client.post(
+                "/v1/chat/completions",
+                json={"model": "fast", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert rejected.status_code == 429
+            assert rejected.headers["X-RateLimit-Limit"] == "5"
+            # RPM token MUST NOT have been consumed when TPM rejected
+            assert rejected.headers["X-RateLimit-Remaining"] == "5"
+            assert int(rejected.headers["Retry-After"]) >= 1
+
+            # 2. Small max_tokens=20 succeeds and still sees 4 remaining RPM tokens (5 -> 4)
+            allowed = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "fast",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 20,
+                },
+            )
+            assert allowed.status_code == 200
+            assert allowed.headers["X-RateLimit-Remaining"] == "4"
+            assert allowed.headers["X-RateLimit-Limit-Tokens"] == "100"
+            # Mock returned 1 prompt + 4 completion = 5 total tokens -> 100 - 5 = 95 remaining
+            assert allowed.headers["X-RateLimit-Remaining-Tokens"] == "95"
+    finally:
+        await http_client.aclose()
+
+
+async def test_tpm_full_refund_on_upstream_error() -> None:
+    fake_redis = _InMemoryBucketRedis(now_ms=1_700_000_000_000)
+    key = AuthenticatedKey(
+        id=uuid.UUID("00000000-0000-0000-0000-000000000102"),
+        name="tpm-err",
+        key_prefix="gw_live_tpmerr",
+        rpm_limit=10,
+        tpm_limit=100,
+        daily_budget_usd=None,
+        cache_namespace="tpm-err",
+        is_active=True,
+    )
+    mock_app = create_mock_app(MockSettings(error_rate=1.0, error_status_code=500))
+    http_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock_app))
+    app = create_app(
+        settings=Settings(_env_file=None, admin_token="rl-admin-secret-token"),
+        http_client=http_client,
+        redis_client=fake_redis,  # type: ignore[arg-type]
+    )
+    app.dependency_overrides[require_api_key] = lambda: key
+
+    try:
+        with TestClient(app) as client:
+            resp = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "fast",
+                    "messages": [{"role": "user", "content": "fail"}],
+                    "max_tokens": 80,
+                },
+            )
+            assert resp.status_code == 502
+            # Reserved tokens were fully refunded (100 tokens intact in bucket)
+            tpm_tokens, _ = fake_redis.buckets[tpm_bucket_key(key.id)]
+            assert tpm_tokens == 100.0
     finally:
         await http_client.aclose()

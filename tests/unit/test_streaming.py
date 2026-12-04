@@ -27,7 +27,7 @@ def _make_gateway_app(http_client: httpx.AsyncClient) -> FastAPI:
         name="test-key",
         key_prefix="gw_live_test",
         rpm_limit=0,  # Unlimited in streaming unit tests to avoid Redis dependency
-        tpm_limit=100_000,
+        tpm_limit=0,
         daily_budget_usd=None,
         cache_namespace="test",
         is_active=True,

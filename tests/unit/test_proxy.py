@@ -24,7 +24,7 @@ def _with_test_auth(app: FastAPI) -> FastAPI:
         name="test-key",
         key_prefix="gw_live_test",
         rpm_limit=0,  # Unlimited in proxy unit tests to avoid Redis dependency
-        tpm_limit=100_000,
+        tpm_limit=0,
         daily_budget_usd=None,
         cache_namespace="test",
         is_active=True,

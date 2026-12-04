@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     log_prompts: bool = False
     log_level: str = "INFO"
     max_request_body_bytes: int = Field(default=1_048_576, ge=1)
+    default_max_tokens: int = Field(default=1024, ge=1)
 
     # Caching
     semantic_threshold: float = Field(default=0.92, ge=0.0, le=1.0)

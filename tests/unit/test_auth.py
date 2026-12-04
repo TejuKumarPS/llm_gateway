@@ -51,9 +51,22 @@ class FakeRedis:
         return deleted
 
     async def eval(
-        self, _script: str, _numkeys: int, _key: str, capacity: int, *_args: object
+        self, _script: str, numkeys: int, *_args: object
     ) -> list[int]:
-        return [1, max(0, int(capacity) - 1), 0, 9_999_999_999]
+        if int(numkeys) == 2:
+            rpm_cap = int(_args[2])  # type: ignore[arg-type]
+            tpm_cap = int(_args[4])  # type: ignore[arg-type]
+            return [
+                1,
+                max(0, rpm_cap - 1),
+                0,
+                9_999_999_999,
+                max(0, tpm_cap - 10),
+                0,
+                9_999_999_999,
+                0,
+            ]
+        return [max(0, int(_args[1]) - 1), 9_999_999_999]  # type: ignore[arg-type]
 
     async def aclose(self) -> None:
         return None

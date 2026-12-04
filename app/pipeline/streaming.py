@@ -4,7 +4,7 @@ import asyncio
 import codecs
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -147,6 +147,7 @@ async def stream_upstream_sse(
     messages_payload: list[dict[str, Any]],
     provider_name: str,
     model_name: str,
+    on_complete: Callable[[StreamUsage], Awaitable[None]] | None = None,
 ) -> AsyncIterator[bytes]:
     """Forward upstream SSE bytes immediately and close upstream on disconnect or completion."""
     accumulator = SSEAccumulator()
@@ -181,11 +182,16 @@ async def stream_upstream_sse(
         stream_error = exc.message
         yield _format_sse_error(exc.message, code="stream_interrupted")
     finally:
-        # Shield cleanup so an active client-disconnect cancellation does not abort aclose().
+        usage, _ = accumulator.finalize(messages_payload)
+        # Shield cleanup and refund callback so client-disconnect cancellation cannot abort them.
         with anyio.CancelScope(shield=True):
             await upstream.aclose()
+            if on_complete is not None:
+                try:
+                    await on_complete(usage)
+                except Exception as exc:
+                    logger.warning("stream_completion_callback_failed", error=str(exc))
 
-        usage, _ = accumulator.finalize(messages_payload)
         duration_ms = round((time.perf_counter() - start) * 1000.0, 3)
         logger.info(
             "stream_completed",
