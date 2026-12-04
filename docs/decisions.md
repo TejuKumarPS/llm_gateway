@@ -1,0 +1,54 @@
+# Architecture & Design Decisions Log
+
+Short, dated engineering notes capturing key trade-offs, deferred work, and known limitations.
+
+---
+
+## 2026-12-01 — PostgreSQL 16 and Redis Stack for state and vector caching (S01)
+
+- **Context:** The gateway needs durable storage for API keys and request logs, plus low-latency shared state for rate-limiting counters, auth caching, circuit breakers, and semantic vector search.
+- **Decision:** Use **PostgreSQL 16** (async SQLAlchemy 2 + `asyncpg` + Alembic) as the primary relational database and **Redis Stack** (`redis/redis-stack-server`) for auth caching, Lua token buckets, circuit breaker state, and the semantic HNSW cache index.
+- **Trade-off / Rationale:** Keeps the infrastructure footprint to two standard containers (`postgres` and `redis`) instead of introducing a separate vector database (Qdrant/Chroma) alongside Redis.
+
+## 2026-12-01 — PostgreSQL mapped to host port 5433 in Docker Compose (S01)
+
+- **Context:** Developer machines frequently already run a local PostgreSQL instance on the default port `5432`.
+- **Decision:** Expose Postgres on host port `5433` (`5433:5432` in `docker-compose.yml` and `.github/workflows/ci.yml`) while keeping container-to-container traffic on internal port `5432`.
+- **Trade-off / Rationale:** Avoids port collisions on developer workstations without changing internal Docker networking (`postgres:5432`). Host-side tools (`alembic`, `pytest`, local scripts) connect via `localhost:5433`.
+
+## 2026-12-03 — Upstream error mapping policy (S05)
+
+- **Context:** Upstream providers return varied HTTP error codes (`400`, `401`, `403`, `404`, `413`, `422`, `429`, `5xx`) and transport/timeout failures, and upstream `401`/`403` bodies may echo provider credentials or account hints.
+- **Decision:** In `app/api/chat.py` (`_map_provider_error`) and `app/providers/openai_compat.py`:
+  - `400`, `404`, `413`, `422` from upstream map to client `400 BadRequestError` (caller-fixable request errors).
+  - `401` and `403` from upstream map to `502 UpstreamError` (`code="upstream_auth_error"`) with a generic message so upstream provider credentials/details are never leaked to gateway clients.
+  - `429`, `5xx`, invalid upstream JSON, and network errors map to `502 UpstreamError`.
+  - Upstream timeouts map to `504 GatewayTimeoutError`.
+- **Trade-off / Rationale:** Preserves clean client-vs-gateway fault boundaries and prevents secret/account leakage while keeping all responses in the OpenAI error envelope.
+
+## 2026-12-04 — Streaming token estimation with tiktoken and `include_usage` injection deferred to S12 (S06)
+
+- **Context:** OpenAI-compatible streaming endpoints omit the final `usage` chunk unless the client sends `stream_options: {"include_usage": true}` (and some providers ignore it or omit usage entirely).
+- **Decision:** For Week 1 (S06), forward client payloads unchanged without injecting `stream_options.include_usage`. When an upstream stream omits usage, estimate prompt and completion tokens via `tiktoken` (`cl100k_base`, with a `~4 chars/token` offline fallback in `app/core/tokens.py`) and flag `tokens_estimated=True` in `StreamUsage`.
+- **Deferred Work:** Automatic `stream_options.include_usage` injection (when safe for the target provider) and persisting `tokens_estimated` into `request_logs` are deferred to S12 (usage & cost accounting).
+
+## 2026-12-04 — Client disconnect before first upstream response byte (S06)
+
+- **Context:** In `app/api/chat.py`, `provider.stream_chat_completion(...)` awaits the upstream response headers before returning a `StreamingResponse` whose generator polls `request.is_disconnected()` inside `stream_upstream_sse`.
+- **Known Limitation:** If the client disconnects *after* sending the request but *before* the upstream provider sends its initial response status/headers, the gateway does not cancel the pending upstream `client.stream(...).__aenter__()` call until the provider responds or times out; once streaming begins, disconnects cancel and close the upstream stream promptly.
+- **Future Mitigation:** Wrap pre-header upstream initiation with a disconnect-watcher task if slow pre-TTFB cancellation becomes critical.
+
+## 2026-12-04 — Running `alembic upgrade head` at container startup (S07)
+
+- **Context:** `docker-compose.yml` starts the gateway with `sh -c "alembic upgrade head && uvicorn app.main:app ..."`.
+- **Decision:** Acceptable for single-instance local development and v1 single-node deployment.
+- **Trade-off / Limitation:** Running `alembic upgrade head` inside the application entrypoint will race if multiple gateway replicas boot concurrently against the same Postgres database. Multi-replica deployments must move migrations to a dedicated pre-deploy job or init container before starting app replicas.
+
+## 2026-12-04 — Week 1 baseline vs spec targets (S09)
+
+- **Context:** `docs/PROJECT_SPEC.md` section 7 sets initial Week 1 targets (`<= 5 ms` p50 and `<= 15 ms` p95 non-streaming overhead, `<= 20 ms` p95 streaming TTFB/TTFC overhead, `>= 300 req/s` throughput on a 2 vCPU / 4 GB machine) and states that targets are validated on Linux and revisited with evidence rather than changed silently.
+- **Measured Numbers (Windows 11 + Docker Desktop/WSL2, single Uvicorn worker, 60 s warmup, 3 runs each):**
+  - `c=20, 10s x 3` (`bench/results/week1_baseline.json`): non-streaming direct `50.010 ms` p50 / `77.065 ms` p95 (`368.73 req/s`), gateway `77.177 ms` p50 / `211.668 ms` p95 (`225.36 req/s`), overhead **`27.168 ms` p50 / `134.603 ms` p95**; streaming TTFC direct `54.105 ms` p50 / `166.023 ms` p95 (`279.17 req/s`), gateway `72.735 ms` p50 / `146.156 ms` p95 (`81.98 req/s`), overhead **`18.558 ms` p50** and p95 **`not meaningful (measurement noise)`** (gateway p95 < direct p95).
+  - `c=20, 30s x 3` (`bench/results/week1_baseline_30s.json`): non-streaming overhead **`20.214 ms` p50 / `95.604 ms` p95** (`271.20 req/s` gateway vs `411.44 req/s` direct); streaming TTFC overhead **`20.219 ms` p50 / `66.089 ms` p95** (`92.27 req/s` gateway vs `359.78 req/s` direct).
+  - `c=5, 10s x 3` (`bench/results/week1_baseline_c5.json`): non-streaming overhead **`3.997 ms` p50 / `5.033 ms` p95** (`103.40 req/s` gateway vs `113.46 req/s` direct); streaming TTFC overhead **`3.345 ms` p50 / `4.074 ms` p95** (`73.30 req/s` gateway vs `107.38 req/s` direct).
+- **Decision:** Keep the spec targets in `docs/PROJECT_SPEC.md` **as-is** until re-measured on a Linux host (the deployment VM) in Week 6. The targets in the spec are validated only on Linux 2 vCPU, and the Windows Docker Desktop/WSL2 baseline misses them at `concurrency=20` due to shared-laptop load generation, WSL2 port-forwarding/virtualization overhead, and single-worker Uvicorn saturation (whereas at `concurrency=5` per-request overhead drops to `3.997 ms` p50 / `5.033 ms` p95).

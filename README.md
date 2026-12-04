@@ -51,6 +51,16 @@ pytest -v -rs
 
 GitHub Actions (`.github/workflows/ci.yml`) runs `ruff check .`, `alembic upgrade head`, and `pytest` against Postgres 16 (`5433:5432`) and Redis Stack (`6379:6379`) service containers on every push and pull request to `main`.
 
+## Benchmarks
+
+Run the Week 1 baseline overhead benchmark (60 s warmup + 3 measured runs, direct-to-mock vs through-gateway) against the running Docker Compose stack (`MOCK_LATENCY_MS=0`, `MOCK_TOKEN_DELAY_MS=0`, using `ADMIN_TOKEN` or `GATEWAY_API_KEY` from environment):
+
+```bash
+python -m bench.baseline_overhead
+```
+
+Results are saved to [bench/results/week1_baseline.json](bench/results/week1_baseline.json) and [bench/results/week1_baseline.md](bench/results/week1_baseline.md) (alongside 30s and low-concurrency runs in [week1_baseline_30s.md](bench/results/week1_baseline_30s.md) and [week1_baseline_c5.md](bench/results/week1_baseline_c5.md)). See [docs/decisions.md](docs/decisions.md) for architecture and design trade-offs.
+
 ## Project structure
 
 ```
