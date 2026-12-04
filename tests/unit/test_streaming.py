@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.core.auth import AuthenticatedKey, require_api_key
-from app.core.config import Settings
+from app.core.config import AliasConfig, CandidateConfig, ModelsConfig, ProviderConfig, Settings
 from app.main import create_app
 from app.pipeline.streaming import SSEAccumulator
 from mock_llm.config import MockSettings
@@ -286,6 +286,22 @@ async def test_streaming_captures_usage_when_present_and_estimates_when_absent()
     mock_app = create_mock_app(MockSettings(output_tokens=5))
     shared_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock_app))
     gateway_app = _make_gateway_app(shared_client)
+
+    # Second gateway with supports_stream_usage=False to verify estimation fallback
+    no_usage_models = ModelsConfig(
+        providers={"mock": ProviderConfig(supports_stream_usage=False)},
+        aliases={
+            "fast": AliasConfig(
+                candidates=[CandidateConfig(provider="mock", model="mock-small")]
+            )
+        },
+    )
+    gateway_no_inject = create_app(
+        Settings(_env_file=None), models_config=no_usage_models, http_client=shared_client
+    )
+    gateway_no_inject.dependency_overrides[require_api_key] = gateway_app.dependency_overrides[
+        require_api_key
+    ]
     log_stream = _capture_json_logs()
 
     try:
@@ -293,7 +309,7 @@ async def test_streaming_captures_usage_when_present_and_estimates_when_absent()
             transport=httpx.ASGITransport(app=gateway_app),
             base_url="http://gateway.test",
         ) as client:
-            # 1. With include_usage=True -> exact usage captured, tokens_estimated=False
+            # 1. With include_usage=True -> exact usage captured AND delivered to client
             async with client.stream(
                 "POST",
                 "/v1/chat/completions",
@@ -305,9 +321,11 @@ async def test_streaming_captures_usage_when_present_and_estimates_when_absent()
                 },
             ) as resp_with_usage:
                 assert resp_with_usage.status_code == 200
-                await resp_with_usage.aread()
+                body_with_usage = (await resp_with_usage.aread()).decode()
+            assert '"usage"' in body_with_usage
 
-            # 2. Without include_usage -> estimated via tiktoken, tokens_estimated=True
+            # 2. Without include_usage on mock (supports_stream_usage=True) ->
+            #    injected upstream for exact usage, stripped before client sees it
             async with client.stream(
                 "POST",
                 "/v1/chat/completions",
@@ -316,22 +334,47 @@ async def test_streaming_captures_usage_when_present_and_estimates_when_absent()
                     "messages": [{"role": "user", "content": "one two three"}],
                     "stream": True,
                 },
-            ) as resp_no_usage:
-                assert resp_no_usage.status_code == 200
-                await resp_no_usage.aread()
+            ) as resp_injected:
+                assert resp_injected.status_code == 200
+                body_stripped = (await resp_injected.aread()).decode()
+            assert '"usage"' not in body_stripped
+
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=gateway_no_inject),
+                base_url="http://gateway.test",
+            ) as client_no_inject,
+            client_no_inject.stream(
+                "POST",
+                "/v1/chat/completions",
+                json={
+                    "model": "fast",
+                    "messages": [{"role": "user", "content": "one two three"}],
+                    "stream": True,
+                },
+            ) as resp_est,
+        ):
+            # 3. Without include_usage on provider with supports_stream_usage=False -> estimated
+            assert resp_est.status_code == 200
+            await resp_est.aread()
 
         stream_logs = [
             entry
             for entry in _parse_json_logs(log_stream)
             if entry.get("event") == "stream_completed"
         ]
-        assert len(stream_logs) == 2
+        assert len(stream_logs) == 3
 
-        exact_log, est_log = stream_logs[0], stream_logs[1]
-        assert exact_log["tokens_estimated"] is False
-        assert exact_log["prompt_tokens"] == 3
-        assert exact_log["completion_tokens"] == 5
-        assert exact_log["total_tokens"] == 8
+        exact_client_log, injected_log, est_log = stream_logs
+        assert exact_client_log["tokens_estimated"] is False
+        assert exact_client_log["prompt_tokens"] == 3
+        assert exact_client_log["completion_tokens"] == 5
+        assert exact_client_log["total_tokens"] == 8
+
+        assert injected_log["tokens_estimated"] is False
+        assert injected_log["prompt_tokens"] == 3
+        assert injected_log["completion_tokens"] == 5
+        assert injected_log["total_tokens"] == 8
 
         assert est_log["tokens_estimated"] is True
         assert est_log["prompt_tokens"] > 0

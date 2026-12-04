@@ -78,6 +78,9 @@ class _InMemorySession:
         key_hash = next(iter(compiled.params.values()), None)
         return _ScalarResult(self._rows_by_hash.get(key_hash))
 
+    def add_all(self, _objs: list[Any]) -> None:
+        return None
+
     async def commit(self) -> None:
         return None
 

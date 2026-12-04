@@ -1,0 +1,296 @@
+"""Non-blocking bounded-queue async writer for Postgres `request_logs`."""
+
+import asyncio
+import contextlib
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+
+import structlog
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.db.models import RequestLog
+
+logger = structlog.get_logger(__name__)
+
+
+class _MonotonicCounter:
+    """In-process metric-ready counter."""
+
+    def __init__(self) -> None:
+        self._value = 0
+
+    @property
+    def value(self) -> int:
+        """Current counter value."""
+        return self._value
+
+    def inc(self, amount: int = 1) -> int:
+        """Increment counter by `amount` and return the new total."""
+        self._value += amount
+        return self._value
+
+    def reset(self) -> None:
+        """Reset counter to zero (primarily for unit tests)."""
+        self._value = 0
+
+
+DroppedLogsCounter = _MonotonicCounter
+dropped_logs_counter = _MonotonicCounter()
+failed_log_writes_counter = _MonotonicCounter()
+
+
+def coerce_request_uuid(request_id: str | None) -> uuid.UUID:
+    """Convert an `X-Request-Id` string into a UUID (deterministic UUIDv5 for custom strings)."""
+    if not request_id:
+        return uuid.uuid4()
+    try:
+        return uuid.UUID(request_id)
+    except ValueError:
+        return uuid.uuid5(uuid.NAMESPACE_OID, request_id)
+
+
+@dataclass(slots=True, frozen=True)
+class RequestLogEntry:
+    """In-memory log payload enqueued after request completion."""
+
+    id: uuid.UUID
+    ts: datetime
+    api_key_id: uuid.UUID | None
+    requested_model: str
+    resolved_provider: str | None
+    resolved_model: str | None
+    route_reason: str | None
+    cache_status: str
+    similarity_score: float | None
+    status_code: int
+    stream: bool
+    prompt_tokens: int
+    completion_tokens: int
+    tokens_estimated: bool
+    cost_usd: Decimal
+    latency_ms: float
+    ttfb_ms: float | None
+    retries: int = 0
+    fallback_used: bool = False
+    error_type: str | None = None
+
+    def to_orm(self) -> RequestLog:
+        """Convert to a SQLAlchemy `RequestLog` ORM row."""
+        return RequestLog(
+            id=self.id,
+            ts=self.ts,
+            api_key_id=self.api_key_id,
+            requested_model=self.requested_model,
+            resolved_provider=self.resolved_provider,
+            resolved_model=self.resolved_model,
+            route_reason=self.route_reason,
+            cache_status=self.cache_status,
+            similarity_score=self.similarity_score,
+            status_code=self.status_code,
+            stream=self.stream,
+            prompt_tokens=self.prompt_tokens,
+            completion_tokens=self.completion_tokens,
+            tokens_estimated=self.tokens_estimated,
+            cost_usd=self.cost_usd,
+            latency_ms=self.latency_ms,
+            ttfb_ms=self.ttfb_ms,
+            retries=self.retries,
+            fallback_used=self.fallback_used,
+            error_type=self.error_type,
+        )
+
+
+class RequestLogWriter:
+    """Async background batch writer with bounded queue and graceful shutdown flush.
+
+    Backpressure policy: drop newest entry on `QueueFull` and increment
+    `dropped_logs_counter` so request handlers never block.
+    """
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession] | None,
+        *,
+        maxsize: int = 10_000,
+        batch_size: int = 100,
+        flush_interval: float = 0.25,
+        max_write_retries: int = 3,
+        retry_backoff_seconds: float = 0.1,
+        dropped_counter: _MonotonicCounter | None = None,
+        failed_writes_counter: _MonotonicCounter | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._queue: asyncio.Queue[RequestLogEntry | None] = asyncio.Queue(maxsize=maxsize)
+        self._batch_size = max(1, batch_size)
+        self._flush_interval = max(0.01, flush_interval)
+        self._max_write_retries = max(0, max_write_retries)
+        self._retry_backoff_seconds = max(0.0, retry_backoff_seconds)
+        self.dropped_counter = dropped_counter or dropped_logs_counter
+        self.failed_writes_counter = failed_writes_counter or failed_log_writes_counter
+        self._task: asyncio.Task[None] | None = None
+        self._closing = False
+
+    @property
+    def qsize(self) -> int:
+        """Approximate number of queued log entries."""
+        return self._queue.qsize()
+
+    def enqueue(self, entry: RequestLogEntry) -> bool:
+        """Enqueue a log entry without blocking; drops newest if the queue is full."""
+        if self._closing:
+            self.dropped_counter.inc()
+            return False
+        try:
+            self._queue.put_nowait(entry)
+            return True
+        except asyncio.QueueFull:
+            self.dropped_counter.inc()
+            logger.warning(
+                "request_log_queue_full_dropped_newest",
+                dropped_total=self.dropped_counter.value,
+            )
+            return False
+
+    def start(self) -> None:
+        """Start the background flush worker task if not already running."""
+        if self._task is None or self._task.done():
+            self._closing = False
+            self._task = asyncio.create_task(self._worker_loop())
+
+    async def _write_batch(self, batch: list[RequestLogEntry]) -> None:
+        if not batch or self._session_factory is None:
+            return
+        last_exc: Exception | None = None
+        for attempt in range(self._max_write_retries + 1):
+            try:
+                async with self._session_factory() as session:
+                    session.add_all([item.to_orm() for item in batch])
+                    await session.commit()
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt < self._max_write_retries and self._retry_backoff_seconds > 0:
+                    await asyncio.sleep(self._retry_backoff_seconds * (2**attempt))
+
+        self.failed_writes_counter.inc(len(batch))
+        logger.warning(
+            "request_log_batch_dropped_after_retries",
+            batch_size=len(batch),
+            attempts=self._max_write_retries + 1,
+            failed_total=self.failed_writes_counter.value,
+            error=str(last_exc),
+        )
+
+    async def _drain_batch(
+        self, first_item: RequestLogEntry | None
+    ) -> tuple[list[RequestLogEntry], bool]:
+        """Collect up to `batch_size` available entries; return `(batch, saw_stop_sentinel)`."""
+        batch: list[RequestLogEntry] = []
+        stop_seen = False
+
+        if first_item is None:
+            stop_seen = True
+        else:
+            batch.append(first_item)
+
+        while len(batch) < self._batch_size:
+            try:
+                nxt = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if nxt is None:
+                stop_seen = True
+            else:
+                batch.append(nxt)
+
+        return batch, stop_seen
+
+    async def _worker_loop(self) -> None:
+        while True:
+            try:
+                first_item = await asyncio.wait_for(
+                    self._queue.get(),
+                    timeout=self._flush_interval,
+                )
+            except TimeoutError:
+                continue
+
+            batch, stop_seen = await self._drain_batch(first_item)
+            await self._write_batch(batch)
+            if stop_seen:
+                # Drain any entries enqueued concurrently right before shutdown sentinel.
+                while not self._queue.empty():
+                    rem, _ = await self._drain_batch(self._queue.get_nowait())
+                    await self._write_batch(rem)
+                break
+
+    async def flush_now(self) -> None:
+        """Synchronously drain and persist all currently queued entries (useful in tests)."""
+        while not self._queue.empty():
+            item = self._queue.get_nowait()
+            batch, _ = await self._drain_batch(item)
+            await self._write_batch(batch)
+
+    async def stop(self, *, timeout: float = 5.0) -> None:
+        """Signal shutdown and flush all remaining queued log entries."""
+        self._closing = True
+        if self._task is not None and not self._task.done():
+            # Put sentinel; if queue is completely full, flush directly after cancelling wait.
+            try:
+                self._queue.put_nowait(None)
+                await asyncio.wait_for(self._task, timeout=timeout)
+                return
+            except (asyncio.QueueFull, TimeoutError):
+                self._task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._task
+        await self.flush_now()
+
+
+def make_log_entry(
+    *,
+    request_id: str | None,
+    api_key_id: uuid.UUID | None,
+    requested_model: str,
+    resolved_provider: str | None,
+    resolved_model: str | None,
+    route_reason: str | None,
+    cache_status: str,
+    status_code: int,
+    stream: bool,
+    prompt_tokens: int,
+    completion_tokens: int,
+    tokens_estimated: bool,
+    cost_usd: Decimal,
+    latency_ms: float,
+    ttfb_ms: float | None = None,
+    similarity_score: float | None = None,
+    retries: int = 0,
+    fallback_used: bool = False,
+    error_type: str | None = None,
+) -> RequestLogEntry:
+    """Construct a `RequestLogEntry` stamped with current UTC time."""
+    return RequestLogEntry(
+        id=coerce_request_uuid(request_id),
+        ts=datetime.now(UTC),
+        api_key_id=api_key_id,
+        requested_model=requested_model,
+        resolved_provider=resolved_provider,
+        resolved_model=resolved_model,
+        route_reason=route_reason,
+        cache_status=cache_status,
+        similarity_score=similarity_score,
+        status_code=status_code,
+        stream=stream,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        tokens_estimated=tokens_estimated,
+        cost_usd=cost_usd,
+        latency_ms=latency_ms,
+        ttfb_ms=ttfb_ms,
+        retries=retries,
+        fallback_used=fallback_used,
+        error_type=error_type,
+    )

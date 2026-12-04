@@ -1,1 +1,65 @@
-# Placeholder – pricing data will be defined here in later steps.
+# Model token pricing (USD per 1,000,000 input/output tokens).
+# See docs/PROJECT_SPEC.md FR-8.2: free tiers and the mock server use virtual
+# reference prices so cost savings can be measured.
+# Entries with verified: false have not been live-checked against the cited URL.
+
+models:
+  mock-small:
+    input_per_million_usd: 0.15
+    output_per_million_usd: 0.60
+    is_virtual: true
+    billing_label: "virtual reference price (unverified; mapped to small tier)"
+    source_url: "https://openai.com/api/pricing/"
+    effective_date: "2026-11-26"
+    verified: false
+    verified_on: null
+
+  mock-large:
+    input_per_million_usd: 2.50
+    output_per_million_usd: 10.00
+    is_virtual: true
+    billing_label: "virtual reference price (unverified; mapped to large tier)"
+    source_url: "https://openai.com/api/pricing/"
+    effective_date: "2026-11-26"
+    verified: false
+    verified_on: null
+
+  gpt-4o-mini:
+    input_per_million_usd: 0.15
+    output_per_million_usd: 0.60
+    is_virtual: false
+    billing_label: "reference list price (unverified)"
+    source_url: "https://openai.com/api/pricing/"
+    effective_date: "2026-11-26"
+    verified: false
+    verified_on: null
+
+  gpt-4o:
+    input_per_million_usd: 2.50
+    output_per_million_usd: 10.00
+    is_virtual: false
+    billing_label: "reference list price (unverified)"
+    source_url: "https://openai.com/api/pricing/"
+    effective_date: "2026-11-26"
+    verified: false
+    verified_on: null
+
+  llama-3.1-8b-instant:
+    input_per_million_usd: 0.05
+    output_per_million_usd: 0.08
+    is_virtual: true
+    billing_label: "virtual reference price (unverified; Groq free-tier dev usage)"
+    source_url: "https://groq.com/pricing/"
+    effective_date: "2026-11-26"
+    verified: false
+    verified_on: null
+
+  llama-3.3-70b-versatile:
+    input_per_million_usd: 0.59
+    output_per_million_usd: 0.79
+    is_virtual: true
+    billing_label: "virtual reference price (unverified; Groq free-tier dev usage)"
+    source_url: "https://groq.com/pricing/"
+    effective_date: "2026-11-26"
+    verified: false
+    verified_on: null

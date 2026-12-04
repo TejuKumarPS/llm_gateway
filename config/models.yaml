@@ -1,5 +1,13 @@
-# Model aliases and ordered upstream candidate chains.
+# Model aliases, ordered upstream candidate chains, and per-provider capabilities.
 # See docs/PROJECT_SPEC.md section 12.
+
+providers:
+  mock:
+    supports_stream_usage: true
+  openai:
+    supports_stream_usage: true
+  groq:
+    supports_stream_usage: false
 
 aliases:
   fast:

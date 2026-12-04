@@ -15,14 +15,17 @@ from app.api.models import router as models_router
 from app.core.config import (
     DEFAULT_ADMIN_TOKEN_PLACEHOLDER,
     ModelsConfig,
+    PricingConfig,
     Settings,
     load_models_config,
+    load_pricing_config,
 )
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging, get_logger
 from app.core.middleware import RequestIDMiddleware
 from app.core.redis_backoff import RedisBackoff
 from app.core.tokens import count_text_tokens
+from app.db.log_writer import RequestLogWriter
 from app.db.session import create_db_engine_and_sessionmaker
 from app.pipeline.ratelimit import RPMRateLimiter
 
@@ -30,9 +33,11 @@ from app.pipeline.ratelimit import RPMRateLimiter
 def create_app(
     settings: Settings | None = None,
     models_config: ModelsConfig | None = None,
+    pricing_config: PricingConfig | None = None,
     http_client: httpx.AsyncClient | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     redis_client: Redis | None = None,
+    log_writer: RequestLogWriter | None = None,
 ) -> FastAPI:
     """Build and return the configured FastAPI application."""
     resolved_settings = settings or Settings()
@@ -51,6 +56,11 @@ def create_app(
         models_config
         if models_config is not None
         else load_models_config(resolved_settings.models_config_path)
+    )
+    resolved_pricing = (
+        pricing_config
+        if pricing_config is not None
+        else load_pricing_config(resolved_settings.pricing_config_path)
     )
 
     @asynccontextmanager
@@ -90,9 +100,23 @@ def create_app(
         )
         application.state.redis_client = r_client
 
+        owns_log_writer = log_writer is None
+        writer = (
+            log_writer
+            if log_writer is not None
+            else RequestLogWriter(
+                application.state.session_factory,
+                maxsize=resolved_settings.log_queue_maxsize,
+            )
+        )
+        application.state.log_writer = writer
+        writer.start()
+
         try:
             yield
         finally:
+            if owns_log_writer:
+                await writer.stop()
             if owns_client:
                 await client.aclose()
             if owns_redis:
@@ -112,8 +136,11 @@ def create_app(
     redis_backoff = RedisBackoff(backoff_seconds=resolved_settings.redis_fail_backoff_seconds)
     application.state.settings = resolved_settings
     application.state.models_config = resolved_models
+    application.state.pricing_config = resolved_pricing
     application.state.redis_backoff = redis_backoff
     application.state.rate_limiter = RPMRateLimiter(backoff=redis_backoff)
+    if log_writer is not None:
+        application.state.log_writer = log_writer
     if http_client is not None:
         application.state.http_client = http_client
     if session_factory is not None:

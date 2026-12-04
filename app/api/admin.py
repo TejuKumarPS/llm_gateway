@@ -1,13 +1,13 @@
 """Admin API endpoints for API key lifecycle management."""
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import (
@@ -15,8 +15,8 @@ from app.core.auth import (
     invalidate_auth_cache,
     require_admin_token,
 )
-from app.core.errors import GatewayError
-from app.db.models import APIKey
+from app.core.errors import BadRequestError, GatewayError
+from app.db.models import APIKey, RequestLog
 from app.db.session import get_db_session
 
 router = APIRouter(
@@ -170,3 +170,186 @@ async def revoke_key(
     redis_client: Redis | None = getattr(request.app.state, "redis_client", None)
     await invalidate_auth_cache(redis_client, row.key_hash)
     return APIKeyResponse.from_orm_row(row)
+
+
+class UsageAggregate(BaseModel):
+    """Aggregated request, token, virtual cost, and cache metrics."""
+
+    requests: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    cost_usd: float
+    cache_hits: int
+    cache_hit_ratio: float
+
+
+class KeyUsageResponse(UsageAggregate):
+    """Usage breakdown for a single `api_key_id`."""
+
+    api_key_id: uuid.UUID | None
+
+
+class ModelUsageResponse(UsageAggregate):
+    """Usage breakdown for a single `(provider, model)` pair."""
+
+    provider: str | None
+    model: str
+
+
+class UsageReportResponse(BaseModel):
+    """Response payload for `GET /admin/usage`."""
+
+    totals: UsageAggregate
+    by_key: list[KeyUsageResponse]
+    by_model: list[ModelUsageResponse]
+
+
+def _parse_optional_uuid(raw: str | None) -> uuid.UUID | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return uuid.UUID(raw.strip())
+    except ValueError as exc:
+        raise BadRequestError(
+            f"Invalid UUID for key_id: '{raw}'",
+            code="invalid_key_id",
+            param="key_id",
+        ) from exc
+
+
+def _parse_optional_dt(raw: str | None, param: str) -> datetime | None:
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise BadRequestError(
+            f"Invalid ISO-8601 timestamp for '{param}': '{raw}'",
+            code="invalid_timestamp",
+            param=param,
+        ) from exc
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _build_aggregate(
+    requests: int,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cost_usd: float,
+    cache_hits: int,
+) -> UsageAggregate:
+    ratio = round(cache_hits / requests, 6) if requests > 0 else 0.0
+    return UsageAggregate(
+        requests=requests,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        cost_usd=round(cost_usd, 10),
+        cache_hits=cache_hits,
+        cache_hit_ratio=ratio,
+    )
+
+
+@router.get("/usage", response_model=UsageReportResponse)
+async def get_usage(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    key_id: Annotated[str | None, Query()] = None,
+    from_ts: Annotated[str | None, Query(alias="from")] = None,
+    to_ts: Annotated[str | None, Query(alias="to")] = None,
+) -> UsageReportResponse:
+    """Return aggregated usage, virtual cost, and cache hit ratio per key and per model."""
+    parsed_key_id = _parse_optional_uuid(key_id)
+    parsed_from = _parse_optional_dt(from_ts, "from")
+    parsed_to = _parse_optional_dt(to_ts, "to")
+
+    conditions = []
+    if parsed_key_id is not None:
+        conditions.append(RequestLog.api_key_id == parsed_key_id)
+    if parsed_from is not None:
+        conditions.append(RequestLog.ts >= parsed_from)
+    if parsed_to is not None:
+        conditions.append(RequestLog.ts < parsed_to)
+
+    cache_hit_expr = func.coalesce(
+        func.sum(
+            case(
+                (RequestLog.cache_status.in_(("HIT-EXACT", "HIT-SEMANTIC")), 1),
+                else_=0,
+            )
+        ),
+        0,
+    )
+
+    by_key_stmt = (
+        select(
+            RequestLog.api_key_id,
+            func.count(RequestLog.id).label("requests"),
+            func.coalesce(func.sum(RequestLog.prompt_tokens), 0).label("prompt_tokens"),
+            func.coalesce(func.sum(RequestLog.completion_tokens), 0).label("completion_tokens"),
+            func.coalesce(func.sum(RequestLog.cost_usd), 0).label("cost_usd"),
+            cache_hit_expr.label("cache_hits"),
+        )
+        .where(*conditions)
+        .group_by(RequestLog.api_key_id)
+    )
+    key_rows = (await session.execute(by_key_stmt)).all()
+
+    by_key: list[KeyUsageResponse] = []
+    tot_req = 0
+    tot_prompt = 0
+    tot_comp = 0
+    tot_cost = 0.0
+    tot_hits = 0
+    for row in key_rows:
+        reqs = int(row.requests)
+        pt = int(row.prompt_tokens)
+        ct = int(row.completion_tokens)
+        cost = float(row.cost_usd)
+        hits = int(row.cache_hits)
+        agg = _build_aggregate(reqs, pt, ct, cost, hits)
+        by_key.append(KeyUsageResponse(api_key_id=row.api_key_id, **agg.model_dump()))
+        tot_req += reqs
+        tot_prompt += pt
+        tot_comp += ct
+        tot_cost += cost
+        tot_hits += hits
+
+    model_label = func.coalesce(RequestLog.resolved_model, RequestLog.requested_model)
+    by_model_stmt = (
+        select(
+            RequestLog.resolved_provider.label("provider"),
+            model_label.label("model"),
+            func.count(RequestLog.id).label("requests"),
+            func.coalesce(func.sum(RequestLog.prompt_tokens), 0).label("prompt_tokens"),
+            func.coalesce(func.sum(RequestLog.completion_tokens), 0).label("completion_tokens"),
+            func.coalesce(func.sum(RequestLog.cost_usd), 0).label("cost_usd"),
+            cache_hit_expr.label("cache_hits"),
+        )
+        .where(*conditions)
+        .group_by(RequestLog.resolved_provider, model_label)
+    )
+    model_rows = (await session.execute(by_model_stmt)).all()
+
+    by_model = [
+        ModelUsageResponse(
+            provider=row.provider,
+            model=str(row.model),
+            **_build_aggregate(
+                int(row.requests),
+                int(row.prompt_tokens),
+                int(row.completion_tokens),
+                float(row.cost_usd),
+                int(row.cache_hits),
+            ).model_dump(),
+        )
+        for row in model_rows
+    ]
+
+    totals = _build_aggregate(tot_req, tot_prompt, tot_comp, tot_cost, tot_hits)
+    return UsageReportResponse(totals=totals, by_key=by_key, by_model=by_model)

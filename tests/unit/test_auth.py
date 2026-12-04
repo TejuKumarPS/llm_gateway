@@ -100,6 +100,9 @@ class FakeAsyncSession:
             obj.created_at = datetime.now(UTC)
         self._db[obj.id] = obj
 
+    def add_all(self, _objs: list[Any]) -> None:
+        return None
+
     async def commit(self) -> None:
         return None
 

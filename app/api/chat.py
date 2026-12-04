@@ -1,6 +1,8 @@
 """Chat completions proxy endpoint (`POST /v1/chat/completions`)."""
 
 import json
+import time
+from decimal import Decimal
 from typing import Annotated, Any
 
 import httpx
@@ -11,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from redis.asyncio import Redis
 
 from app.core.auth import AuthenticatedKey, require_api_key
-from app.core.config import CandidateConfig, ModelsConfig, Settings
+from app.core.config import CandidateConfig, ModelsConfig, PricingConfig, Settings
 from app.core.errors import (
     BadRequestError,
     GatewayError,
@@ -21,8 +23,9 @@ from app.core.errors import (
     UpstreamError,
 )
 from app.core.tokens import count_text_tokens, estimate_messages_tokens
+from app.db.log_writer import RequestLogWriter, make_log_entry
 from app.pipeline.ratelimit import RPMRateLimiter
-from app.pipeline.streaming import StreamUsage, stream_upstream_sse
+from app.pipeline.streaming import StreamOutcome, stream_upstream_sse
 from app.providers import ProviderError, build_provider
 
 router = APIRouter(tags=["chat"])
@@ -49,8 +52,10 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = False
 
 
-def _resolve_candidate(alias_name: str, models_config: ModelsConfig) -> CandidateConfig:
-    """Resolve a requested model alias to its primary upstream candidate."""
+def _resolve_candidate(
+    alias_name: str, models_config: ModelsConfig
+) -> tuple[CandidateConfig, str]:
+    """Resolve a requested model alias to `(primary_candidate, route_reason)`."""
     alias = models_config.get_alias(alias_name)
     if alias is None:
         raise BadRequestError(
@@ -60,7 +65,7 @@ def _resolve_candidate(alias_name: str, models_config: ModelsConfig) -> Candidat
         )
 
     if alias.candidates:
-        return alias.candidates[0]
+        return alias.candidates[0], "direct"
 
     # Simple default for routed aliases (e.g. `auto`) until rule-based routing lands in S21.
     target_alias_name = alias.tiers.get("cheap") or next(iter(alias.tiers.values()))
@@ -71,7 +76,7 @@ def _resolve_candidate(alias_name: str, models_config: ModelsConfig) -> Candidat
             code="invalid_model_config",
             param="model",
         )
-    return target_alias.candidates[0]
+    return target_alias.candidates[0], f"{alias_name}:default_{target_alias_name}"
 
 
 async def _parse_chat_request(
@@ -126,20 +131,18 @@ def _map_provider_error(exc: ProviderError) -> GatewayError:
     return UpstreamError(exc.message)
 
 
-def _extract_completion_total_tokens(
+def _extract_completion_usage(
     result: dict[str, Any],
     raw_messages: list[dict[str, Any]],
-) -> int:
-    """Read total_tokens from provider usage, or estimate via tiktoken if absent."""
+) -> tuple[int, int, bool]:
+    """Return `(prompt_tokens, completion_tokens, tokens_estimated)` for non-streaming JSON."""
     usage = result.get("usage")
-    if isinstance(usage, dict):
-        total = usage.get("total_tokens")
-        if isinstance(total, int) and total >= 0:
-            return total
-        prompt = usage.get("prompt_tokens")
-        completion = usage.get("completion_tokens")
-        if isinstance(prompt, int) or isinstance(completion, int):
-            return max(0, int(prompt or 0) + int(completion or 0))
+    if isinstance(usage, dict) and (
+        "prompt_tokens" in usage or "completion_tokens" in usage
+    ):
+        prompt_tokens = max(0, int(usage.get("prompt_tokens") or 0))
+        completion_tokens = max(0, int(usage.get("completion_tokens") or 0))
+        return prompt_tokens, completion_tokens, False
 
     prompt_est = estimate_messages_tokens(raw_messages)
     completion_text = ""
@@ -150,7 +153,51 @@ def _extract_completion_total_tokens(
             msg = first.get("message")
             if isinstance(msg, dict) and isinstance(msg.get("content"), str):
                 completion_text = msg["content"]
-    return prompt_est + count_text_tokens(completion_text)
+    return prompt_est, count_text_tokens(completion_text), True
+
+
+def _enqueue_request_log(
+    log_writer: RequestLogWriter | None,
+    *,
+    request: Request,
+    api_key: AuthenticatedKey,
+    requested_model: str,
+    resolved_provider: str | None,
+    resolved_model: str | None,
+    route_reason: str | None,
+    status_code: int,
+    stream: bool,
+    prompt_tokens: int,
+    completion_tokens: int,
+    tokens_estimated: bool,
+    cost_usd: Decimal,
+    latency_ms: float,
+    ttfb_ms: float | None = None,
+    error_type: str | None = None,
+) -> None:
+    if log_writer is None:
+        return
+    request_id: str | None = getattr(request.state, "request_id", None)
+    log_writer.enqueue(
+        make_log_entry(
+            request_id=request_id,
+            api_key_id=api_key.id,
+            requested_model=requested_model,
+            resolved_provider=resolved_provider,
+            resolved_model=resolved_model,
+            route_reason=route_reason,
+            cache_status="MISS",
+            status_code=status_code,
+            stream=stream,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            tokens_estimated=tokens_estimated,
+            cost_usd=cost_usd,
+            latency_ms=round(latency_ms, 3),
+            ttfb_ms=ttfb_ms,
+            error_type=error_type,
+        )
+    )
 
 
 @router.post("/v1/chat/completions")
@@ -159,13 +206,18 @@ async def chat_completions(
     api_key: Annotated[AuthenticatedKey, Depends(require_api_key)],
 ) -> Response:
     """Proxy a streaming or non-streaming chat completion request to the resolved provider."""
+    req_start = time.perf_counter()
     settings: Settings = request.app.state.settings
     models_config: ModelsConfig = request.app.state.models_config
+    pricing_config: PricingConfig = getattr(
+        request.app.state, "pricing_config", None
+    ) or PricingConfig()
     http_client: httpx.AsyncClient = request.app.state.http_client
     redis_client: Redis | None = getattr(request.app.state, "redis_client", None)
     rate_limiter: RPMRateLimiter = getattr(request.app.state, "rate_limiter", None) or (
         RPMRateLimiter()
     )
+    log_writer: RequestLogWriter | None = getattr(request.app.state, "log_writer", None)
 
     payload = await _parse_chat_request(request, settings.max_request_body_bytes)
     raw_messages = [msg.model_dump() for msg in payload.messages]
@@ -181,7 +233,25 @@ async def chat_completions(
         reserved_tokens=reserved_tokens,
     )
     if not rl_result.allowed:
-        raise RateLimitError(headers=rl_result.headers(include_retry_after=True))
+        err = RateLimitError(headers=rl_result.headers(include_retry_after=True))
+        _enqueue_request_log(
+            log_writer,
+            request=request,
+            api_key=api_key,
+            requested_model=payload.model,
+            resolved_provider=None,
+            resolved_model=None,
+            route_reason=None,
+            status_code=err.status_code,
+            stream=payload.stream,
+            prompt_tokens=0,
+            completion_tokens=0,
+            tokens_estimated=False,
+            cost_usd=Decimal("0"),
+            latency_ms=(time.perf_counter() - req_start) * 1000.0,
+            error_type=err.code,
+        )
+        raise err
 
     async def _refund_reserved(actual_tokens: int) -> tuple[int, int] | None:
         if rl_result.tpm_reserved <= 0:
@@ -194,13 +264,33 @@ async def chat_completions(
         )
 
     try:
-        candidate = _resolve_candidate(payload.model, models_config)
+        candidate, route_reason = _resolve_candidate(payload.model, models_config)
         provider = build_provider(
             candidate.provider,
             settings,
             http_client,
             base_url_override=candidate.base_url,
         )
+    except GatewayError as exc:
+        await _refund_reserved(0)
+        _enqueue_request_log(
+            log_writer,
+            request=request,
+            api_key=api_key,
+            requested_model=payload.model,
+            resolved_provider=None,
+            resolved_model=None,
+            route_reason=None,
+            status_code=exc.status_code,
+            stream=payload.stream,
+            prompt_tokens=0,
+            completion_tokens=0,
+            tokens_estimated=False,
+            cost_usd=Decimal("0"),
+            latency_ms=(time.perf_counter() - req_start) * 1000.0,
+            error_type=exc.code or exc.error_type,
+        )
+        raise
     except Exception:
         await _refund_reserved(0)
         raise
@@ -214,19 +304,94 @@ async def chat_completions(
     }
 
     if payload.stream:
+        client_stream_options = upstream_payload.get("stream_options")
+        client_requested_usage = isinstance(client_stream_options, dict) and bool(
+            client_stream_options.get("include_usage", False)
+        )
+        strip_usage_chunk = False
+        if not client_requested_usage and models_config.supports_stream_usage(
+            candidate.provider
+        ):
+            merged_options = (
+                dict(client_stream_options) if isinstance(client_stream_options, dict) else {}
+            )
+            merged_options["include_usage"] = True
+            upstream_payload["stream_options"] = merged_options
+            strip_usage_chunk = True
+
         try:
             upstream_stream = await provider.stream_chat_completion(upstream_payload)
         except ProviderError as exc:
             await _refund_reserved(0)
-            raise _map_provider_error(exc) from exc
+            mapped = _map_provider_error(exc)
+            _enqueue_request_log(
+                log_writer,
+                request=request,
+                api_key=api_key,
+                requested_model=payload.model,
+                resolved_provider=candidate.provider,
+                resolved_model=candidate.model,
+                route_reason=route_reason,
+                status_code=mapped.status_code,
+                stream=True,
+                prompt_tokens=0,
+                completion_tokens=0,
+                tokens_estimated=False,
+                cost_usd=Decimal("0"),
+                latency_ms=(time.perf_counter() - req_start) * 1000.0,
+                error_type=mapped.code or mapped.error_type,
+            )
+            raise mapped from exc
 
         if await request.is_disconnected():
             await upstream_stream.aclose()
             await _refund_reserved(0)
+            _enqueue_request_log(
+                log_writer,
+                request=request,
+                api_key=api_key,
+                requested_model=payload.model,
+                resolved_provider=candidate.provider,
+                resolved_model=candidate.model,
+                route_reason=route_reason,
+                status_code=499,
+                stream=True,
+                prompt_tokens=0,
+                completion_tokens=0,
+                tokens_estimated=True,
+                cost_usd=Decimal("0"),
+                latency_ms=(time.perf_counter() - req_start) * 1000.0,
+                error_type="client_disconnected",
+            )
             return Response(status_code=499)
 
-        async def _on_stream_complete(stream_usage: StreamUsage) -> None:
-            await _refund_reserved(stream_usage.total_tokens)
+        async def _on_stream_complete(outcome: StreamOutcome) -> None:
+            usage = outcome.usage
+            await _refund_reserved(usage.total_tokens)
+            cost_usd = pricing_config.compute_cost_usd(
+                candidate.model, usage.prompt_tokens, usage.completion_tokens
+            )
+            error_type = outcome.stream_error or (
+                "client_disconnected" if outcome.cancelled else None
+            )
+            _enqueue_request_log(
+                log_writer,
+                request=request,
+                api_key=api_key,
+                requested_model=payload.model,
+                resolved_provider=candidate.provider,
+                resolved_model=candidate.model,
+                route_reason=route_reason,
+                status_code=200,
+                stream=True,
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                tokens_estimated=usage.tokens_estimated,
+                cost_usd=cost_usd,
+                latency_ms=(time.perf_counter() - req_start) * 1000.0,
+                ttfb_ms=outcome.ttfb_ms,
+                error_type=error_type,
+            )
 
         return StreamingResponse(
             stream_upstream_sse(
@@ -236,6 +401,7 @@ async def chat_completions(
                 provider_name=candidate.provider,
                 model_name=candidate.model,
                 on_complete=_on_stream_complete,
+                strip_usage_chunk=strip_usage_chunk,
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", **gateway_headers},
@@ -245,13 +411,53 @@ async def chat_completions(
         result = await provider.chat_completion(upstream_payload)
     except ProviderError as exc:
         await _refund_reserved(0)
-        raise _map_provider_error(exc) from exc
+        mapped = _map_provider_error(exc)
+        _enqueue_request_log(
+            log_writer,
+            request=request,
+            api_key=api_key,
+            requested_model=payload.model,
+            resolved_provider=candidate.provider,
+            resolved_model=candidate.model,
+            route_reason=route_reason,
+            status_code=mapped.status_code,
+            stream=False,
+            prompt_tokens=0,
+            completion_tokens=0,
+            tokens_estimated=False,
+            cost_usd=Decimal("0"),
+            latency_ms=(time.perf_counter() - req_start) * 1000.0,
+            error_type=mapped.code or mapped.error_type,
+        )
+        raise mapped from exc
 
-    actual_tokens = _extract_completion_total_tokens(result, raw_messages)
+    prompt_tokens, completion_tokens, tokens_estimated = _extract_completion_usage(
+        result, raw_messages
+    )
+    actual_tokens = prompt_tokens + completion_tokens
     reconciled = await _refund_reserved(actual_tokens)
     if reconciled is not None:
         new_remaining, new_reset = reconciled
         rl_result = rl_result.with_tpm_remaining(new_remaining, new_reset)
         gateway_headers.update(rl_result.headers())
 
+    cost_usd = pricing_config.compute_cost_usd(
+        candidate.model, prompt_tokens, completion_tokens
+    )
+    _enqueue_request_log(
+        log_writer,
+        request=request,
+        api_key=api_key,
+        requested_model=payload.model,
+        resolved_provider=candidate.provider,
+        resolved_model=candidate.model,
+        route_reason=route_reason,
+        status_code=200,
+        stream=False,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        tokens_estimated=tokens_estimated,
+        cost_usd=cost_usd,
+        latency_ms=(time.perf_counter() - req_start) * 1000.0,
+    )
     return JSONResponse(status_code=200, content=result, headers=gateway_headers)

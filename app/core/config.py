@@ -1,5 +1,6 @@
-"""Application configuration and models.yaml loader."""
+"""Application configuration, models.yaml loader, and pricing.yaml loader."""
 
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,7 @@ class Settings(BaseSettings):
     # Logging & request limits
     log_prompts: bool = False
     log_level: str = "INFO"
+    log_queue_maxsize: int = Field(default=10_000, ge=1)
     max_request_body_bytes: int = Field(default=1_048_576, ge=1)
     default_max_tokens: int = Field(default=1024, ge=1)
 
@@ -60,6 +62,19 @@ class Settings(BaseSettings):
 
     # Config paths
     models_config_path: Path = Path("config/models.yaml")
+    pricing_config_path: Path = Path("config/pricing.yaml")
+
+
+class ProviderConfig(BaseModel):
+    """Per-provider capability flags configured in `models.yaml`."""
+
+    supports_stream_usage: bool = False
+
+
+_DEFAULT_PROVIDER_CAPS: dict[str, ProviderConfig] = {
+    "mock": ProviderConfig(supports_stream_usage=True),
+    "openai": ProviderConfig(supports_stream_usage=True),
+}
 
 
 class CandidateConfig(BaseModel):
@@ -92,6 +107,7 @@ class AliasConfig(BaseModel):
 class ModelsConfig(BaseModel):
     """Validated representation of `config/models.yaml`."""
 
+    providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     aliases: dict[str, AliasConfig] = Field(default_factory=dict)
 
     def get_alias(self, name: str) -> AliasConfig | None:
@@ -102,12 +118,54 @@ class ModelsConfig(BaseModel):
         """Return configured alias names in definition order."""
         return list(self.aliases.keys())
 
+    def supports_stream_usage(self, provider_name: str) -> bool:
+        """Return True if `provider_name` supports `stream_options.include_usage`."""
+        cfg = self.providers.get(provider_name) or _DEFAULT_PROVIDER_CAPS.get(provider_name)
+        return cfg.supports_stream_usage if cfg is not None else False
 
-def load_models_config(path: Path | str) -> ModelsConfig:
-    """Load and validate model aliases from a YAML file."""
+
+class ModelPricing(BaseModel):
+    """Per-model token pricing entry loaded from `config/pricing.yaml`."""
+
+    input_per_million_usd: Decimal = Field(ge=Decimal("0"))
+    output_per_million_usd: Decimal = Field(ge=Decimal("0"))
+    is_virtual: bool = False
+    billing_label: str = Field(min_length=1)
+    source_url: str = Field(min_length=1)
+    effective_date: str = Field(min_length=1)
+    verified: bool = False
+    verified_on: str | None = None
+
+
+_ONE_MILLION = Decimal("1000000")
+
+
+class PricingConfig(BaseModel):
+    """Validated representation of `config/pricing.yaml`."""
+
+    models: dict[str, ModelPricing] = Field(default_factory=dict)
+
+    def compute_cost_usd(
+        self,
+        model_name: str | None,
+        prompt_tokens: int,
+        completion_tokens: int,
+    ) -> Decimal:
+        """Compute virtual or list USD cost for `(model_name, prompt_tokens, completion_tokens)`."""
+        if not model_name:
+            return Decimal("0")
+        entry = self.models.get(model_name)
+        if entry is None:
+            return Decimal("0")
+        prompt_cost = Decimal(max(0, prompt_tokens)) * entry.input_per_million_usd
+        completion_cost = Decimal(max(0, completion_tokens)) * entry.output_per_million_usd
+        return ((prompt_cost + completion_cost) / _ONE_MILLION).quantize(Decimal("0.0000000001"))
+
+
+def _load_yaml_mapping(path: Path | str, label: str) -> dict[str, Any]:
     config_path = Path(path)
     if not config_path.exists():
-        raise FileNotFoundError(f"Models configuration file not found: {config_path}")
+        raise FileNotFoundError(f"{label} configuration file not found: {config_path}")
 
     with config_path.open("r", encoding="utf-8") as handle:
         raw: Any = yaml.safe_load(handle)
@@ -116,5 +174,14 @@ def load_models_config(path: Path | str) -> ModelsConfig:
         raw = {}
     if not isinstance(raw, dict):
         raise ValueError(f"Expected mapping at root of {config_path}, got {type(raw).__name__}")
+    return raw
 
-    return ModelsConfig.model_validate(raw)
+
+def load_models_config(path: Path | str) -> ModelsConfig:
+    """Load and validate model aliases and provider flags from a YAML file."""
+    return ModelsConfig.model_validate(_load_yaml_mapping(path, "Models"))
+
+
+def load_pricing_config(path: Path | str) -> PricingConfig:
+    """Load and validate model token pricing from a YAML file."""
+    return PricingConfig.model_validate(_load_yaml_mapping(path, "Pricing"))

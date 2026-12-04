@@ -28,6 +28,18 @@ class StreamUsage:
     tokens_estimated: bool
 
 
+@dataclass(slots=True)
+class StreamOutcome:
+    """Final telemetry emitted when an SSE stream completes, errors, or disconnects."""
+
+    usage: StreamUsage
+    ttfb_ms: float | None
+    duration_ms: float
+    finish_reason: str | None
+    cancelled: bool
+    stream_error: str | None
+
+
 class SSEAccumulator:
     """Incrementally parses SSE `data:` lines from raw byte chunks without delaying them."""
 
@@ -141,13 +153,70 @@ def _format_sse_error(message: str, code: str) -> bytes:
     return f"data: {json.dumps(error_event)}\n\ndata: [DONE]\n\n".encode()
 
 
+def _split_sse_event(buffer: bytes) -> tuple[bytes, bytes] | None:
+    """Pop the first complete SSE event (`\\n\\n` or `\\r\\n\\r\\n` terminated) if present."""
+    lf_idx = buffer.find(b"\n\n")
+    crlf_idx = buffer.find(b"\r\n\r\n")
+    if lf_idx == -1 and crlf_idx == -1:
+        return None
+    if crlf_idx != -1 and (lf_idx == -1 or crlf_idx < lf_idx):
+        cut = crlf_idx + 4
+        return buffer[:cut], buffer[cut:]
+    cut = lf_idx + 2
+    return buffer[:cut], buffer[cut:]
+
+
+def _strip_usage_from_sse_event(event_bytes: bytes) -> bytes | None:
+    """Remove gateway-injected usage payloads from an SSE event before client delivery."""
+    if b'"usage"' not in event_bytes and b"'usage'" not in event_bytes:
+        return event_bytes
+
+    text = event_bytes.decode("utf-8", errors="replace")
+    kept_lines: list[str] = []
+    modified = False
+
+    for line in text.splitlines():
+        stripped = line.rstrip("\r")
+        if not stripped.startswith("data:"):
+            kept_lines.append(stripped)
+            continue
+        payload_str = stripped[5:].strip()
+        if not payload_str or payload_str == "[DONE]":
+            kept_lines.append(stripped)
+            continue
+        try:
+            parsed = json.loads(payload_str)
+        except ValueError:
+            kept_lines.append(stripped)
+            continue
+
+        if isinstance(parsed, dict) and "usage" in parsed:
+            modified = True
+            choices = parsed.get("choices")
+            if not choices:
+                # Drop pure usage-only chunk injected by include_usage=True.
+                continue
+            parsed.pop("usage", None)
+            kept_lines.append(f"data: {json.dumps(parsed)}")
+        else:
+            kept_lines.append(stripped)
+
+    if not modified:
+        return event_bytes
+    if not kept_lines:
+        return None
+    return ("\n".join(kept_lines) + "\n\n").encode("utf-8")
+
+
 async def stream_upstream_sse(
     request: Request,
     upstream: UpstreamStream,
     messages_payload: list[dict[str, Any]],
     provider_name: str,
     model_name: str,
-    on_complete: Callable[[StreamUsage], Awaitable[None]] | None = None,
+    on_complete: Callable[[StreamOutcome], Awaitable[None]] | None = None,
+    *,
+    strip_usage_chunk: bool = False,
 ) -> AsyncIterator[bytes]:
     """Forward upstream SSE bytes immediately and close upstream on disconnect or completion."""
     accumulator = SSEAccumulator()
@@ -155,6 +224,7 @@ async def stream_upstream_sse(
     ttfb_ms: float | None = None
     cancelled = False
     stream_error: str | None = None
+    event_buffer = b""
 
     try:
         async for chunk in upstream.iter_bytes():
@@ -163,11 +233,33 @@ async def stream_upstream_sse(
                 break
             if not chunk:
                 continue
-            if ttfb_ms is None:
-                ttfb_ms = round((time.perf_counter() - start) * 1000.0, 3)
-            accumulator.feed(chunk)
-            yield chunk
+
+            if not strip_usage_chunk:
+                if ttfb_ms is None:
+                    ttfb_ms = round((time.perf_counter() - start) * 1000.0, 3)
+                accumulator.feed(chunk)
+                yield chunk
+                continue
+
+            event_buffer += chunk
+            while (split := _split_sse_event(event_buffer)) is not None:
+                event_bytes, event_buffer = split
+                accumulator.feed(event_bytes)
+                filtered = _strip_usage_from_sse_event(event_bytes)
+                if filtered:
+                    if ttfb_ms is None:
+                        ttfb_ms = round((time.perf_counter() - start) * 1000.0, 3)
+                    yield filtered
         else:
+            if strip_usage_chunk and event_buffer:
+                accumulator.feed(event_buffer)
+                filtered_tail = _strip_usage_from_sse_event(event_buffer)
+                event_buffer = b""
+                if filtered_tail:
+                    if ttfb_ms is None:
+                        ttfb_ms = round((time.perf_counter() - start) * 1000.0, 3)
+                    yield filtered_tail
+
             accumulator.flush()
             if not accumulator.saw_done and not await request.is_disconnected():
                 stream_error = "missing_done"
@@ -183,16 +275,24 @@ async def stream_upstream_sse(
         yield _format_sse_error(exc.message, code="stream_interrupted")
     finally:
         usage, _ = accumulator.finalize(messages_payload)
-        # Shield cleanup and refund callback so client-disconnect cancellation cannot abort them.
+        duration_ms = round((time.perf_counter() - start) * 1000.0, 3)
+        outcome = StreamOutcome(
+            usage=usage,
+            ttfb_ms=ttfb_ms,
+            duration_ms=duration_ms,
+            finish_reason=accumulator.finish_reason,
+            cancelled=cancelled,
+            stream_error=stream_error,
+        )
+        # Shield cleanup and completion callbacks so client disconnects still refund & log.
         with anyio.CancelScope(shield=True):
             await upstream.aclose()
             if on_complete is not None:
                 try:
-                    await on_complete(usage)
+                    await on_complete(outcome)
                 except Exception as exc:
                     logger.warning("stream_completion_callback_failed", error=str(exc))
 
-        duration_ms = round((time.perf_counter() - start) * 1000.0, 3)
         logger.info(
             "stream_completed",
             provider=provider_name,
