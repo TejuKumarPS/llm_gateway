@@ -29,6 +29,7 @@ from app.core.tokens import count_text_tokens
 from app.db.log_writer import DroppedLogsCounter, RequestLogWriter, _MonotonicCounter
 from app.db.session import create_db_engine_and_sessionmaker
 from app.metrics import GatewayMetrics
+from app.pipeline.cache import ExactCache
 from app.pipeline.ratelimit import FailOpenCounter, RPMRateLimiter
 
 
@@ -41,6 +42,7 @@ def create_app(
     redis_client: Redis | None = None,
     log_writer: RequestLogWriter | None = None,
     metrics: GatewayMetrics | None = None,
+    exact_cache: ExactCache | None = None,
 ) -> FastAPI:
     """Build and return the configured FastAPI application."""
     resolved_settings = settings or Settings()
@@ -149,6 +151,12 @@ def create_app(
     application.state.redis_backoff = redis_backoff
     application.state.rate_limiter = RPMRateLimiter(
         fail_open_counter=FailOpenCounter(on_inc=resolved_metrics.inc_rate_limit_fail_open),
+        backoff=redis_backoff,
+    )
+    application.state.exact_cache = exact_cache or ExactCache(
+        ttl_seconds=resolved_settings.cache_ttl_seconds,
+        max_entries=resolved_settings.cache_max_entries,
+        max_entry_bytes=resolved_settings.cache_max_entry_bytes,
         backoff=redis_backoff,
     )
     if log_writer is not None:

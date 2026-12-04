@@ -20,30 +20,29 @@ from mock_llm.config import MockSettings
 from mock_llm.main import create_app as create_mock_app
 
 
-async def _services_available(db_url: str, redis_url: str) -> bool:
+async def _postgres_available(db_url: str) -> bool:
     engine, _ = create_db_engine_and_sessionmaker(db_url)
-    redis = Redis.from_url(redis_url, decode_responses=True)
     try:
         async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
-        await redis.ping()
         return True
     except Exception:
         return False
     finally:
-        await redis.aclose()
         await engine.dispose()
 
 
-async def test_postgres_alembic_and_auth_lifecycle() -> None:
+async def test_postgres_alembic_and_auth_lifecycle(
+    real_redis: Redis,
+    test_redis_url: str,
+) -> None:
     db_url = os.environ.get(
         "DATABASE_URL",
         "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway",
     )
-    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 
-    if not await _services_available(db_url, redis_url):
-        pytest.skip("Postgres or Redis is not reachable on localhost")
+    if not await _postgres_available(db_url):
+        pytest.skip("Postgres is not reachable on localhost")
 
     # Run Alembic upgrade head against real Postgres (off the active asyncio loop)
     alembic_cfg = Config("alembic.ini")
@@ -53,7 +52,7 @@ async def test_postgres_alembic_and_auth_lifecycle() -> None:
     settings = Settings(
         _env_file=None,
         database_url=db_url,
-        redis_url=redis_url,
+        redis_url=test_redis_url,
         admin_token="integration-admin-secret",
     )
     mock_app = create_mock_app(MockSettings(output_tokens=4))
@@ -99,12 +98,8 @@ async def test_postgres_alembic_and_auth_lifecycle() -> None:
             )
             assert chat_resp.status_code == 200
 
-            redis = Redis.from_url(redis_url, decode_responses=True)
-            try:
-                ttl = await redis.ttl(auth_cache_key(key_hash_val))
-                assert 0 < ttl <= 60
-            finally:
-                await redis.aclose()
+            ttl = await real_redis.ttl(auth_cache_key(key_hash_val))
+            assert 0 < ttl <= 60
 
             # Revoke key -> Redis cache deleted & next client call returns 403
             del_resp = client.delete(f"/admin/keys/{created_id}", headers=admin_headers)
@@ -118,7 +113,7 @@ async def test_postgres_alembic_and_auth_lifecycle() -> None:
             assert disabled_resp.status_code == 403
             assert disabled_resp.json()["error"]["code"] == "key_disabled"
     finally:
-        # Clean up test row and cache key from real DB/Redis
+        # Clean up test row from real DB (Redis db 15 is flushed by real_redis fixture)
         if created_id is not None:
             engine, _ = create_db_engine_and_sessionmaker(db_url)
             try:
@@ -129,10 +124,4 @@ async def test_postgres_alembic_and_auth_lifecycle() -> None:
                     )
             finally:
                 await engine.dispose()
-        if key_hash_val is not None:
-            redis = Redis.from_url(redis_url, decode_responses=True)
-            try:
-                await redis.delete(auth_cache_key(key_hash_val))
-            finally:
-                await redis.aclose()
         await http_client.aclose()

@@ -25,6 +25,12 @@ from app.core.errors import (
 from app.core.tokens import count_text_tokens, estimate_messages_tokens
 from app.db.log_writer import RequestLogWriter, make_log_entry
 from app.metrics import GatewayMetrics, sanitize_model_label, sanitize_provider_label
+from app.pipeline.cache import (
+    ExactCache,
+    build_exact_cache_hash,
+    evaluate_request_eligibility,
+    replay_cached_sse,
+)
 from app.pipeline.ratelimit import RPMRateLimiter
 from app.pipeline.streaming import StreamOutcome, stream_upstream_sse
 from app.providers import ProviderError, build_provider
@@ -82,8 +88,8 @@ def _resolve_candidate(
 
 async def _parse_chat_request(
     request: Request, max_body_bytes: int
-) -> ChatCompletionRequest:
-    """Enforce body size limit incrementally and validate JSON against `ChatCompletionRequest`."""
+) -> tuple[ChatCompletionRequest, dict[str, Any]]:
+    """Enforce body size limit incrementally and return `(validated_model, raw_json)`."""
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:
@@ -113,7 +119,7 @@ async def _parse_chat_request(
         raise BadRequestError("Request body must be a JSON object", code="invalid_request")
 
     try:
-        return ChatCompletionRequest.model_validate(raw_json)
+        return ChatCompletionRequest.model_validate(raw_json), raw_json
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
 
@@ -166,6 +172,7 @@ def _enqueue_request_log(
     resolved_provider: str | None,
     resolved_model: str | None,
     route_reason: str | None,
+    cache_status: str,
     status_code: int,
     stream: bool,
     prompt_tokens: int,
@@ -187,7 +194,7 @@ def _enqueue_request_log(
             resolved_provider=resolved_provider,
             resolved_model=resolved_model,
             route_reason=route_reason,
-            cache_status="MISS",
+            cache_status=cache_status,
             status_code=status_code,
             stream=stream,
             prompt_tokens=prompt_tokens,
@@ -218,11 +225,14 @@ async def chat_completions(
     rate_limiter: RPMRateLimiter = getattr(request.app.state, "rate_limiter", None) or (
         RPMRateLimiter()
     )
+    exact_cache: ExactCache | None = getattr(request.app.state, "exact_cache", None)
     log_writer: RequestLogWriter | None = getattr(request.app.state, "log_writer", None)
     metrics: GatewayMetrics | None = getattr(request.app.state, "metrics", None)
 
     try:
-        payload = await _parse_chat_request(request, settings.max_request_body_bytes)
+        payload, raw_request_payload = await _parse_chat_request(
+            request, settings.max_request_body_bytes
+        )
     except PayloadTooLargeError:
         if metrics is not None:
             metrics.record_request(
@@ -261,7 +271,9 @@ async def chat_completions(
         reserved_tokens=reserved_tokens,
     )
     if not rl_result.allowed:
-        err = RateLimitError(headers=rl_result.headers(include_retry_after=True))
+        err = RateLimitError(
+            headers={**rl_result.headers(include_retry_after=True), "X-GW-Cache": "BYPASS"}
+        )
         elapsed_s = time.perf_counter() - req_start
         if metrics is not None:
             metrics.record_rate_limited(reason=rl_result.rejected_by or "unknown")
@@ -281,6 +293,7 @@ async def chat_completions(
             resolved_provider=None,
             resolved_model=None,
             route_reason=None,
+            cache_status="BYPASS",
             status_code=err.status_code,
             stream=payload.stream,
             prompt_tokens=0,
@@ -330,6 +343,7 @@ async def chat_completions(
             resolved_provider=None,
             resolved_model=None,
             route_reason=None,
+            cache_status="BYPASS",
             status_code=exc.status_code,
             stream=payload.stream,
             prompt_tokens=0,
@@ -345,19 +359,106 @@ async def chat_completions(
         raise
 
     safe_provider = sanitize_provider_label(candidate.provider, models_config)
-    upstream_payload = payload.model_dump(exclude_unset=True)
+    client_stream_options = raw_request_payload.get("stream_options")
+    client_requested_usage = isinstance(client_stream_options, dict) and bool(
+        client_stream_options.get("include_usage", False)
+    )
+
+    eligibility = evaluate_request_eligibility(
+        temperature=payload.temperature,
+        raw_payload=raw_request_payload,
+        cache_header=request.headers.get("x-gw-cache"),
+        max_temperature=settings.cache_max_temperature,
+    )
+    cache_hash: str | None = None
+    cache_status = "BYPASS"
+
+    if eligibility.eligible and exact_cache is not None:
+        cache_hash = build_exact_cache_hash(
+            cache_namespace=api_key.cache_namespace,
+            model_alias=payload.model,
+            messages=raw_messages,
+            raw_payload=raw_request_payload,
+        )
+        cached_response = await exact_cache.get(redis_client, cache_hash)
+        if cached_response is not None:
+            cache_status = "HIT-EXACT"
+            reconciled = await _refund_reserved(0)
+            gateway_headers = {
+                "X-GW-Provider": "cache",
+                "X-GW-Model": str(cached_response.get("model") or candidate.model),
+                "X-GW-Cache": cache_status,
+                **rl_result.headers(),
+            }
+            if reconciled is not None:
+                new_remaining, new_reset = reconciled
+                rl_result = rl_result.with_tpm_remaining(new_remaining, new_reset)
+                gateway_headers.update(rl_result.headers())
+
+            hit_prompt, hit_completion, _ = _extract_completion_usage(
+                cached_response, raw_messages
+            )
+            total_s = time.perf_counter() - req_start
+            if metrics is not None:
+                metrics.record_request(
+                    status=200,
+                    cache=cache_status,
+                    provider=safe_provider,
+                    model=safe_model,
+                    duration_seconds=total_s,
+                    overhead_seconds=total_s,
+                )
+                if payload.stream:
+                    metrics.record_ttfb(total_s)
+                metrics.record_tokens(
+                    model=safe_model,
+                    prompt_tokens=hit_prompt,
+                    completion_tokens=hit_completion,
+                )
+
+            _enqueue_request_log(
+                log_writer,
+                request=request,
+                api_key=api_key,
+                requested_model=payload.model,
+                resolved_provider=candidate.provider,
+                resolved_model=str(cached_response.get("model") or candidate.model),
+                route_reason=route_reason,
+                cache_status=cache_status,
+                status_code=200,
+                stream=payload.stream,
+                prompt_tokens=hit_prompt,
+                completion_tokens=hit_completion,
+                tokens_estimated=False,
+                cost_usd=Decimal("0"),
+                latency_ms=total_s * 1000.0,
+                ttfb_ms=round(total_s * 1000.0, 3) if payload.stream else None,
+            )
+
+            if payload.stream:
+                return StreamingResponse(
+                    replay_cached_sse(
+                        cached_response,
+                        include_usage=client_requested_usage,
+                        chunk_delay_ms=settings.cache_stream_chunk_delay_ms,
+                    ),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", **gateway_headers},
+                )
+            return JSONResponse(status_code=200, content=cached_response, headers=gateway_headers)
+
+        cache_status = "MISS"
+
+    upstream_payload = dict(raw_request_payload)
     upstream_payload["model"] = candidate.model
     gateway_headers = {
         "X-GW-Provider": candidate.provider,
         "X-GW-Model": candidate.model,
+        "X-GW-Cache": cache_status,
         **rl_result.headers(),
     }
 
     if payload.stream:
-        client_stream_options = upstream_payload.get("stream_options")
-        client_requested_usage = isinstance(client_stream_options, dict) and bool(
-            client_stream_options.get("include_usage", False)
-        )
         strip_usage_chunk = False
         if not client_requested_usage and models_config.supports_stream_usage(
             candidate.provider
@@ -383,7 +484,7 @@ async def chat_completions(
                 )
                 metrics.record_request(
                     status=mapped.status_code,
-                    cache="MISS",
+                    cache=cache_status,
                     provider=safe_provider,
                     model=safe_model,
                     duration_seconds=elapsed_s,
@@ -397,6 +498,7 @@ async def chat_completions(
                 resolved_provider=candidate.provider,
                 resolved_model=candidate.model,
                 route_reason=route_reason,
+                cache_status=cache_status,
                 status_code=mapped.status_code,
                 stream=True,
                 prompt_tokens=0,
@@ -415,7 +517,7 @@ async def chat_completions(
             if metrics is not None:
                 metrics.record_request(
                     status=499,
-                    cache="MISS",
+                    cache=cache_status,
                     provider=safe_provider,
                     model=safe_model,
                     duration_seconds=elapsed_s,
@@ -429,6 +531,7 @@ async def chat_completions(
                 resolved_provider=candidate.provider,
                 resolved_model=candidate.model,
                 route_reason=route_reason,
+                cache_status=cache_status,
                 status_code=499,
                 stream=True,
                 prompt_tokens=0,
@@ -443,6 +546,14 @@ async def chat_completions(
         async def _on_stream_complete(outcome: StreamOutcome) -> None:
             usage = outcome.usage
             await _refund_reserved(usage.total_tokens)
+            if (
+                eligibility.eligible
+                and exact_cache is not None
+                and cache_hash is not None
+                and outcome.completion_response is not None
+            ):
+                await exact_cache.set(redis_client, cache_hash, outcome.completion_response)
+
             cost_usd = pricing_config.compute_cost_usd(
                 candidate.model, usage.prompt_tokens, usage.completion_tokens
             )
@@ -453,7 +564,7 @@ async def chat_completions(
             if metrics is not None:
                 metrics.record_request(
                     status=200,
-                    cache="MISS",
+                    cache=cache_status,
                     provider=safe_provider,
                     model=safe_model,
                     duration_seconds=total_s,
@@ -480,6 +591,7 @@ async def chat_completions(
                 resolved_provider=candidate.provider,
                 resolved_model=candidate.model,
                 route_reason=route_reason,
+                cache_status=cache_status,
                 status_code=200,
                 stream=True,
                 prompt_tokens=usage.prompt_tokens,
@@ -521,7 +633,7 @@ async def chat_completions(
             )
             metrics.record_request(
                 status=mapped.status_code,
-                cache="MISS",
+                cache=cache_status,
                 provider=safe_provider,
                 model=safe_model,
                 duration_seconds=total_s,
@@ -535,6 +647,7 @@ async def chat_completions(
             resolved_provider=candidate.provider,
             resolved_model=candidate.model,
             route_reason=route_reason,
+            cache_status=cache_status,
             status_code=mapped.status_code,
             stream=False,
             prompt_tokens=0,
@@ -547,6 +660,9 @@ async def chat_completions(
         raise mapped from exc
 
     upstream_elapsed = time.perf_counter() - upstream_start
+    if eligibility.eligible and exact_cache is not None and cache_hash is not None:
+        await exact_cache.set(redis_client, cache_hash, result)
+
     prompt_tokens, completion_tokens, tokens_estimated = _extract_completion_usage(
         result, raw_messages
     )
@@ -565,7 +681,7 @@ async def chat_completions(
     if metrics is not None:
         metrics.record_request(
             status=200,
-            cache="MISS",
+            cache=cache_status,
             provider=safe_provider,
             model=safe_model,
             duration_seconds=total_s,
@@ -586,6 +702,7 @@ async def chat_completions(
         resolved_provider=candidate.provider,
         resolved_model=candidate.model,
         route_reason=route_reason,
+        cache_status=cache_status,
         status_code=200,
         stream=False,
         prompt_tokens=prompt_tokens,

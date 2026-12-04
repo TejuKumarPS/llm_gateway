@@ -39,6 +39,7 @@ class StreamOutcome:
     cancelled: bool
     stream_error: str | None
     stream_error_code: str | None = None
+    completion_response: dict[str, Any] | None = None
 
 
 class SSEAccumulator:
@@ -50,6 +51,10 @@ class SSEAccumulator:
         self._content_parts: list[str] = []
         self._usage: dict[str, Any] | None = None
         self._flushed = False
+        self.completion_id: str | None = None
+        self.created: int | None = None
+        self.model: str | None = None
+        self.role: str = "assistant"
         self.finish_reason: str | None = None
         self.saw_done: bool = False
 
@@ -70,6 +75,13 @@ class SSEAccumulator:
         if not isinstance(chunk, dict):
             return
 
+        if self.completion_id is None and isinstance(chunk.get("id"), str):
+            self.completion_id = chunk["id"]
+        if self.created is None and isinstance(chunk.get("created"), int):
+            self.created = chunk["created"]
+        if self.model is None and isinstance(chunk.get("model"), str):
+            self.model = chunk["model"]
+
         usage = chunk.get("usage")
         if isinstance(usage, dict) and (
             "prompt_tokens" in usage or "completion_tokens" in usage
@@ -83,8 +95,11 @@ class SSEAccumulator:
                 if first.get("finish_reason") is not None:
                     self.finish_reason = str(first["finish_reason"])
                 delta = first.get("delta")
-                if isinstance(delta, dict) and isinstance(delta.get("content"), str):
-                    self._content_parts.append(delta["content"])
+                if isinstance(delta, dict):
+                    if isinstance(delta.get("role"), str):
+                        self.role = delta["role"]
+                    if isinstance(delta.get("content"), str):
+                        self._content_parts.append(delta["content"])
 
     def feed(self, raw_bytes: bytes) -> None:
         """Decode and inspect complete SSE lines from an incoming byte chunk."""
@@ -139,6 +154,33 @@ class SSEAccumulator:
             ),
             content,
         )
+
+
+    def build_completion_response(
+        self,
+        usage: StreamUsage,
+        content: str,
+        fallback_model: str,
+    ) -> dict[str, Any]:
+        """Build an OpenAI `chat.completion` JSON dict from accumulated SSE chunks."""
+        return {
+            "id": self.completion_id or "chatcmpl-stream",
+            "object": "chat.completion",
+            "created": self.created if self.created is not None else int(time.time()),
+            "model": self.model or fallback_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": self.role, "content": content},
+                    "finish_reason": self.finish_reason,
+                }
+            ],
+            "usage": {
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+            },
+        }
 
 
 def _format_sse_error(message: str, code: str) -> bytes:
@@ -278,8 +320,18 @@ async def stream_upstream_sse(
         stream_error_code = "gateway_timeout" if exc.status_code == 504 else "stream_interrupted"
         yield _format_sse_error(exc.message, code="stream_interrupted")
     finally:
-        usage, _ = accumulator.finalize(messages_payload)
+        usage, content = accumulator.finalize(messages_payload)
         duration_ms = round((time.perf_counter() - start) * 1000.0, 3)
+        completion_response: dict[str, Any] | None = None
+        if (
+            not cancelled
+            and stream_error is None
+            and accumulator.saw_done
+            and accumulator.finish_reason in {"stop", "length"}
+        ):
+            completion_response = accumulator.build_completion_response(
+                usage, content, model_name
+            )
         outcome = StreamOutcome(
             usage=usage,
             ttfb_ms=ttfb_ms,
@@ -288,6 +340,7 @@ async def stream_upstream_sse(
             cancelled=cancelled,
             stream_error=stream_error,
             stream_error_code=stream_error_code,
+            completion_response=completion_response,
         )
         # Shield cleanup and completion callbacks so client disconnects still refund & log.
         with anyio.CancelScope(shield=True):

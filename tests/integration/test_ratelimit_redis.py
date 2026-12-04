@@ -3,14 +3,12 @@
 import asyncio
 import json
 import math
-import os
 import time
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
-import pytest
 from redis.asyncio import Redis
 
 from app.core.auth import AuthenticatedKey, require_api_key
@@ -26,29 +24,14 @@ from mock_llm.config import MockSettings
 from mock_llm.main import create_app as create_mock_app
 
 
-async def _redis_available(redis_url: str) -> bool:
-    redis = Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=1.0)
-    try:
-        await redis.ping()
-        return True
-    except Exception:
-        return False
-    finally:
-        await redis.aclose()
-
-
-async def test_real_redis_atomicity_250_concurrent_requests() -> None:
+async def test_real_redis_atomicity_250_concurrent_requests(real_redis: Redis) -> None:
     """Fire 250 concurrent requests at rpm_limit=10 and verify at most 10 succeed."""
-    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-    if not await _redis_available(redis_url):
-        pytest.skip("Redis is not reachable on localhost")
-
     key_id = uuid.uuid4()
     bucket_key = rpm_bucket_key(key_id)
     rpm_limit = 10
     total_requests = 250
 
-    redis = Redis.from_url(redis_url, decode_responses=True)
+    redis = real_redis
     mock_app = create_mock_app(MockSettings(output_tokens=2))
     upstream_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock_app))
 
@@ -115,17 +98,11 @@ async def test_real_redis_atomicity_250_concurrent_requests() -> None:
         ttl = await redis.ttl(bucket_key)
         assert 0 < ttl <= RPM_BUCKET_TTL_SECONDS
     finally:
-        await redis.delete(bucket_key, tpm_bucket_key(key_id))
         await upstream_client.aclose()
-        await redis.aclose()
 
 
-async def test_real_redis_bucket_ttl_and_refill() -> None:
+async def test_real_redis_bucket_ttl_and_refill(real_redis: Redis) -> None:
     """Verify bucket expires idle keys and refills tokens over real Redis TIME."""
-    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-    if not await _redis_available(redis_url):
-        pytest.skip("Redis is not reachable on localhost")
-
     key_id = uuid.uuid4()
     bucket_key = rpm_bucket_key(key_id)
     # 120 RPM = 2 tokens/second -> 1 token refills in 0.5 s.
@@ -139,42 +116,35 @@ async def test_real_redis_bucket_ttl_and_refill() -> None:
         cache_namespace="refill-test",
         is_active=True,
     )
-    redis = Redis.from_url(redis_url, decode_responses=True)
+    redis = real_redis
     limiter = RPMRateLimiter()
 
-    try:
-        await redis.delete(bucket_key)
-        # Drain full bucket of 120 tokens in one call (cost=120)
-        first = await limiter.check_rpm(redis, auth_key, cost=120)
-        assert first.allowed is True
-        assert first.remaining == 0
+    # Drain full bucket of 120 tokens in one call (cost=120)
+    first = await limiter.check_rpm(redis, auth_key, cost=120)
+    assert first.allowed is True
+    assert first.remaining == 0
 
-        denied = await limiter.check_rpm(redis, auth_key, cost=1)
-        assert denied.allowed is False
-        assert denied.retry_after_seconds >= 1
+    denied = await limiter.check_rpm(redis, auth_key, cost=1)
+    assert denied.allowed is False
+    assert denied.retry_after_seconds >= 1
 
-        ttl = await redis.ttl(bucket_key)
-        assert 0 < ttl <= RPM_BUCKET_TTL_SECONDS
+    ttl = await redis.ttl(bucket_key)
+    assert 0 < ttl <= RPM_BUCKET_TTL_SECONDS
 
-        # Wait slightly over 0.5s so at least 1 token refills via Redis TIME
-        await asyncio.sleep(0.6)
-        refilled = await limiter.check_rpm(redis, auth_key, cost=1)
-        assert refilled.allowed is True
-    finally:
-        await redis.delete(bucket_key)
-        await redis.aclose()
+    # Wait slightly over 0.5s so at least 1 token refills via Redis TIME
+    await asyncio.sleep(0.6)
+    refilled = await limiter.check_rpm(redis, auth_key, cost=1)
+    assert refilled.allowed is True
 
 
-async def test_real_redis_tpm_reserve_refund_and_no_half_consumed_rpm() -> None:
+async def test_real_redis_tpm_reserve_refund_and_no_half_consumed_rpm(
+    real_redis: Redis,
+) -> None:
     """Verify TPM reservation at admission, refund from actual usage, and atomic RPM/TPM."""
-    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-    if not await _redis_available(redis_url):
-        pytest.skip("Redis is not reachable on localhost")
-
     key_id = uuid.uuid4()
     rpm_key = rpm_bucket_key(key_id)
     tpm_key = tpm_bucket_key(key_id)
-    redis = Redis.from_url(redis_url, decode_responses=True)
+    redis = real_redis
     mock_app = create_mock_app(MockSettings(output_tokens=4))
     upstream_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock_app))
 
@@ -254,17 +224,11 @@ async def test_real_redis_tpm_reserve_refund_and_no_half_consumed_rpm() -> None:
                 f"Expected ~90 tokens after streaming refund, got {tpm_after_stream}"
             )
     finally:
-        await redis.delete(rpm_key, tpm_key)
         await upstream_client.aclose()
-        await redis.aclose()
 
 
-async def test_real_redis_disconnected_stream_still_refunds() -> None:
+async def test_real_redis_disconnected_stream_still_refunds(real_redis: Redis) -> None:
     """Verify a client disconnect mid-stream triggers Shielded TPM refund in real Redis."""
-    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-    if not await _redis_available(redis_url):
-        pytest.skip("Redis is not reachable on localhost")
-
     gate = asyncio.Event()
 
     class GatedUpstream(httpx.AsyncByteStream):
@@ -286,7 +250,7 @@ async def test_real_redis_disconnected_stream_still_refunds() -> None:
     key_id = uuid.uuid4()
     rpm_key = rpm_bucket_key(key_id)
     tpm_key = tpm_bucket_key(key_id)
-    redis = Redis.from_url(redis_url, decode_responses=True)
+    redis = real_redis
     upstream_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
     auth_key = AuthenticatedKey(
@@ -367,19 +331,13 @@ async def test_real_redis_disconnected_stream_still_refunds() -> None:
         )
     finally:
         gate.set()
-        await redis.delete(rpm_key, tpm_key)
         await upstream_client.aclose()
-        await redis.aclose()
 
 
-async def test_real_redis_refund_expired_or_full_bucket_caps_at_capacity_and_fresh_timestamp() -> (
-    None
-):
+async def test_real_redis_refund_expired_or_full_bucket_caps_at_capacity_and_fresh_timestamp(
+    real_redis: Redis,
+) -> None:
     """Refunding an expired or already-full bucket must cap at capacity with fresh Redis TIME."""
-    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-    if not await _redis_available(redis_url):
-        pytest.skip("Redis is not reachable on localhost")
-
     key_id = uuid.uuid4()
     tpm_key = tpm_bucket_key(key_id)
     tpm_limit = 100
@@ -393,52 +351,48 @@ async def test_real_redis_refund_expired_or_full_bucket_caps_at_capacity_and_fre
         cache_namespace="refund-edge",
         is_active=True,
     )
-    redis = Redis.from_url(redis_url, decode_responses=True)
+    redis = real_redis
     limiter = RPMRateLimiter()
 
-    try:
-        # 1. Expired / missing key: refund must cap at capacity and set fresh Redis TIME
-        await redis.delete(tpm_key)
-        redis_sec, redis_usec = await redis.time()
-        now_ms = int(redis_sec) * 1000 + int(redis_usec) // 1000
+    # 1. Expired / missing key: refund must cap at capacity and set fresh Redis TIME
+    await redis.delete(tpm_key)
+    redis_sec, redis_usec = await redis.time()
+    now_ms = int(redis_sec) * 1000 + int(redis_usec) // 1000
 
-        res_expired = await limiter.refund_tpm(
-            redis, auth_key, reserved_tokens=80, actual_tokens=10
-        )
-        assert res_expired is not None
-        rem_expired, _ = res_expired
-        assert rem_expired == tpm_limit
+    res_expired = await limiter.refund_tpm(
+        redis, auth_key, reserved_tokens=80, actual_tokens=10
+    )
+    assert res_expired is not None
+    rem_expired, _ = res_expired
+    assert rem_expired == tpm_limit
 
-        stored = await redis.hgetall(tpm_key)
-        assert float(stored["tokens"]) <= float(tpm_limit)
-        assert float(stored["tokens"]) == float(tpm_limit)
-        last_ms_expired = int(stored["last_ms"])
-        assert abs(last_ms_expired - now_ms) < 5_000, (
-            f"Expected fresh Redis TIME last_ms near {now_ms}, got {last_ms_expired}"
-        )
-        ttl_expired = await redis.ttl(tpm_key)
-        assert 0 < ttl_expired <= RPM_BUCKET_TTL_SECONDS
+    stored = await redis.hgetall(tpm_key)
+    assert float(stored["tokens"]) <= float(tpm_limit)
+    assert float(stored["tokens"]) == float(tpm_limit)
+    last_ms_expired = int(stored["last_ms"])
+    assert abs(last_ms_expired - now_ms) < 5_000, (
+        f"Expected fresh Redis TIME last_ms near {now_ms}, got {last_ms_expired}"
+    )
+    ttl_expired = await redis.ttl(tpm_key)
+    assert 0 < ttl_expired <= RPM_BUCKET_TTL_SECONDS
 
-        # 2. Already-full bucket: refund must never exceed capacity and refreshes timestamp
-        await asyncio.sleep(0.05)
-        redis_sec2, redis_usec2 = await redis.time()
-        now_ms2 = int(redis_sec2) * 1000 + int(redis_usec2) // 1000
+    # 2. Already-full bucket: refund must never exceed capacity and refreshes timestamp
+    await asyncio.sleep(0.05)
+    redis_sec2, redis_usec2 = await redis.time()
+    now_ms2 = int(redis_sec2) * 1000 + int(redis_usec2) // 1000
 
-        res_full = await limiter.refund_tpm(
-            redis, auth_key, reserved_tokens=60, actual_tokens=5
-        )
-        assert res_full is not None
-        assert res_full[0] == tpm_limit
-        stored_full = await redis.hgetall(tpm_key)
-        assert float(stored_full["tokens"]) == float(tpm_limit)
-        assert int(stored_full["last_ms"]) >= last_ms_expired
-        assert abs(int(stored_full["last_ms"]) - now_ms2) < 5_000
+    res_full = await limiter.refund_tpm(
+        redis, auth_key, reserved_tokens=60, actual_tokens=5
+    )
+    assert res_full is not None
+    assert res_full[0] == tpm_limit
+    stored_full = await redis.hgetall(tpm_key)
+    assert float(stored_full["tokens"]) == float(tpm_limit)
+    assert int(stored_full["last_ms"]) >= last_ms_expired
+    assert abs(int(stored_full["last_ms"]) - now_ms2) < 5_000
 
-        # 3. Actual > reserved: no extra debit occurs
-        res_over = await limiter.refund_tpm(
-            redis, auth_key, reserved_tokens=20, actual_tokens=35
-        )
-        assert res_over is None
-    finally:
-        await redis.delete(tpm_key)
-        await redis.aclose()
+    # 3. Actual > reserved: no extra debit occurs
+    res_over = await limiter.refund_tpm(
+        redis, auth_key, reserved_tokens=20, actual_tokens=35
+    )
+    assert res_over is None

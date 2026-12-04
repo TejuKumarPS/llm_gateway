@@ -187,7 +187,7 @@ async def test_metrics_records_mix_of_success_429_upstream_error_and_bounds_labe
             _sample_value(
                 families,
                 "gw_requests_total",
-                {"status": "200", "cache": "MISS", "provider": "mock", "model": "fast"},
+                {"status": "200", "cache": "BYPASS", "provider": "mock", "model": "fast"},
             )
             == 3.0
         )
@@ -203,7 +203,7 @@ async def test_metrics_records_mix_of_success_429_upstream_error_and_bounds_labe
             _sample_value(
                 families,
                 "gw_requests_total",
-                {"status": "502", "cache": "MISS", "provider": "mock", "model": "fast"},
+                {"status": "502", "cache": "BYPASS", "provider": "mock", "model": "fast"},
             )
             == 1.0
         )
@@ -534,7 +534,7 @@ async def test_streaming_termination_modes_record_metrics_exactly_once() -> None
             _sample_value(
                 families,
                 "gw_requests_total",
-                {"status": "502", "cache": "MISS", "provider": "mock", "model": "fast"},
+                {"status": "502", "cache": "BYPASS", "provider": "mock", "model": "fast"},
             )
             == 1.0
         )
@@ -543,7 +543,7 @@ async def test_streaming_termination_modes_record_metrics_exactly_once() -> None
             _sample_value(
                 families,
                 "gw_requests_total",
-                {"status": "200", "cache": "MISS", "provider": "mock", "model": "fast"},
+                {"status": "200", "cache": "BYPASS", "provider": "mock", "model": "fast"},
             )
             == 3.0
         )

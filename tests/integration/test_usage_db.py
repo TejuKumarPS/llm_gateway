@@ -21,29 +21,29 @@ from mock_llm.config import MockSettings
 from mock_llm.main import create_app as create_mock_app
 
 
-async def _services_available(db_url: str, redis_url: str) -> bool:
+async def _postgres_available(db_url: str) -> bool:
     engine, _ = create_db_engine_and_sessionmaker(db_url)
-    redis = Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=1.0)
     try:
         async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
-        await redis.ping()
         return True
     except Exception:
         return False
     finally:
-        await redis.aclose()
         await engine.dispose()
 
 
-async def test_postgres_request_logs_flush_and_admin_usage_report() -> None:
+async def test_postgres_request_logs_flush_and_admin_usage_report(
+    real_redis: Redis,
+    test_redis_url: str,
+) -> None:
+    del real_redis
     db_url = os.environ.get(
         "DATABASE_URL",
         "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway",
     )
-    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-    if not await _services_available(db_url, redis_url):
-        pytest.skip("Postgres or Redis is not reachable on localhost")
+    if not await _postgres_available(db_url):
+        pytest.skip("Postgres is not reachable on localhost")
 
     alembic_cfg = Config("alembic.ini")
     alembic_cfg.set_main_option("sqlalchemy.url", db_url)
@@ -69,7 +69,7 @@ async def test_postgres_request_logs_flush_and_admin_usage_report() -> None:
     settings = Settings(
         _env_file=None,
         database_url=db_url,
-        redis_url=redis_url,
+        redis_url=test_redis_url,
         admin_token="usage-integ-admin-secret",
     )
     pricing = load_pricing_config("config/pricing.yaml")

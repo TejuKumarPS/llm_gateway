@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     semantic_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
     cache_ttl_seconds: int = Field(default=86400, ge=1)
     cache_max_temperature: float = Field(default=0.3, ge=0.0, le=2.0)
+    cache_max_entries: int = Field(default=10_000, ge=1)
+    cache_max_entry_bytes: int = Field(default=524_288, ge=1)
+    cache_stream_chunk_delay_ms: float = Field(default=0.0, ge=0.0)
 
     # Config paths
     models_config_path: Path = Path("config/models.yaml")

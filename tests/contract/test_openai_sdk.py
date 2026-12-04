@@ -41,7 +41,11 @@ class _InMemoryRedis:
 
     async def eval(
         self, _script: str, numkeys: int, *_args: object
-    ) -> list[int]:
+    ) -> list[int] | str | int | None:
+        if "ZREM" in _script:
+            return None
+        if "ZPOPMIN" in _script:
+            return 1
         if int(numkeys) == 2:
             rpm_cap = int(_args[2])  # type: ignore[arg-type]
             tpm_cap = int(_args[4])  # type: ignore[arg-type]
