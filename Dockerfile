@@ -10,7 +10,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 ENV TIKTOKEN_CACHE_DIR=/opt/gateway/.tiktoken_cache
 RUN python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
 
-# Copy application code
+# Copy application code and Alembic config
+COPY alembic.ini .
 COPY app/ app/
 COPY config/ config/
 

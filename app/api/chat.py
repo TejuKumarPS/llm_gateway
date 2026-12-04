@@ -1,14 +1,15 @@
 """Chat completions proxy endpoint (`POST /v1/chat/completions`)."""
 
 import json
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.core.auth import AuthenticatedKey, require_api_key
 from app.core.config import CandidateConfig, ModelsConfig, Settings
 from app.core.errors import (
     BadRequestError,
@@ -122,7 +123,10 @@ def _map_provider_error(exc: ProviderError) -> GatewayError:
 
 
 @router.post("/v1/chat/completions")
-async def chat_completions(request: Request) -> Response:
+async def chat_completions(
+    request: Request,
+    _api_key: Annotated[AuthenticatedKey, Depends(require_api_key)],
+) -> Response:
     """Proxy a streaming or non-streaming chat completion request to the resolved provider."""
     settings: Settings = request.app.state.settings
     models_config: ModelsConfig = request.app.state.models_config

@@ -11,7 +11,11 @@ from fastapi import Request
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ValidationError
 
-from app.core.config import Settings, load_models_config
+from app.core.config import (
+    DEFAULT_ADMIN_TOKEN_PLACEHOLDER,
+    Settings,
+    load_models_config,
+)
 from app.core.errors import (
     AuthenticationError,
     BadRequestError,
@@ -258,4 +262,39 @@ def test_structlog_emits_json_with_request_id() -> None:
         and entry.get("request_id") == "log-trace-77"
         and entry.get("status_code") == 200
         for entry in lines
+    )
+
+
+@pytest.mark.parametrize("bad_token", ["", "   ", "too-short-15chr"])
+def test_admin_token_rejects_empty_or_short(
+    bad_token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, admin_token=bad_token)
+
+    monkeypatch.setenv("ADMIN_TOKEN", bad_token)
+    with pytest.raises(ValidationError):
+        create_app()
+
+
+def test_admin_token_placeholder_logs_warning(capsys: pytest.CaptureFixture[str]) -> None:
+    # 1. Placeholder triggers warning at startup
+    create_app(Settings(_env_file=None, admin_token=DEFAULT_ADMIN_TOKEN_PLACEHOLDER))
+    out_placeholder = capsys.readouterr().out
+    warn_lines = [
+        json.loads(line) for line in out_placeholder.splitlines() if line.strip()
+    ]
+    assert any(
+        entry.get("event") == "insecure_admin_token_placeholder"
+        and entry.get("level") == "warning"
+        for entry in warn_lines
+    )
+
+    # 2. Strong >=16-char non-placeholder token emits no placeholder warning
+    create_app(Settings(_env_file=None, admin_token="strong-secret-token-16"))
+    out_strong = capsys.readouterr().out
+    strong_lines = [json.loads(line) for line in out_strong.splitlines() if line.strip()]
+    assert not any(
+        entry.get("event") == "insecure_admin_token_placeholder"
+        for entry in strong_lines
     )

@@ -4,8 +4,11 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_ADMIN_TOKEN_PLACEHOLDER = "change-me-to-a-random-secret"
+MIN_ADMIN_TOKEN_LENGTH = 16
 
 
 class Settings(BaseSettings):
@@ -23,7 +26,18 @@ class Settings(BaseSettings):
         repr=False,
     )
     redis_url: str = Field(default="redis://redis:6379/0", repr=False)
-    admin_token: str = Field(default="change-me-to-a-random-secret", repr=False)
+    admin_token: str = Field(default=DEFAULT_ADMIN_TOKEN_PLACEHOLDER, repr=False)
+
+    @field_validator("admin_token")
+    @classmethod
+    def validate_admin_token(cls, value: str) -> str:
+        """Reject empty or short ADMIN_TOKEN values at startup."""
+        if not value or not value.strip() or len(value) < MIN_ADMIN_TOKEN_LENGTH:
+            raise ValueError(
+                f"ADMIN_TOKEN must not be empty and must be at least "
+                f"{MIN_ADMIN_TOKEN_LENGTH} characters"
+            )
+        return value
 
     # Provider credentials & base URLs
     mock_base_url: str = "http://mock-llm:8001"

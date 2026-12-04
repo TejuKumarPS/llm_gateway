@@ -25,8 +25,9 @@ curl http://localhost:8001/healthz
 ### Endpoints (implemented so far)
 
 - `GET /healthz` — liveness check
-- `GET /v1/models` — list configured model aliases in OpenAI format (`config/models.yaml`)
-- `POST /v1/chat/completions` — streaming SSE and non-streaming proxy pass-through to configured providers (`mock`, OpenAI-compatible)
+- `GET /v1/models` — list configured model aliases in OpenAI format (Bearer API key auth)
+- `POST /v1/chat/completions` — streaming SSE and non-streaming proxy pass-through to configured providers (`mock`, OpenAI-compatible; Bearer API key auth)
+- `POST / GET / PATCH / DELETE /admin/keys` — API key management protected by `ADMIN_TOKEN`
 
 ### Mock LLM server (`mock_llm/`)
 

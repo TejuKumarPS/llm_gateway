@@ -1,14 +1,15 @@
 services:
   gateway:
     build: .
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     ports:
       - "8000:8000"
     env_file:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@postgres:5432/llm_gateway}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql+asyncpg://postgres:postgres@postgres:5432/llm_gateway}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379/0}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me-to-a-random-secret}
       LOG_PROMPTS: ${LOG_PROMPTS:-false}
     depends_on:
@@ -30,7 +31,7 @@ services:
   postgres:
     image: postgres:16
     ports:
-      - "5432:5432"
+      - "5433:5432"
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres

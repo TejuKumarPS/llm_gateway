@@ -5,25 +5,45 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.api.admin import router as admin_router
 from app.api.chat import router as chat_router
 from app.api.health import router as health_router
 from app.api.models import router as models_router
-from app.core.config import ModelsConfig, Settings, load_models_config
+from app.core.config import (
+    DEFAULT_ADMIN_TOKEN_PLACEHOLDER,
+    ModelsConfig,
+    Settings,
+    load_models_config,
+)
 from app.core.errors import register_error_handlers
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, get_logger
 from app.core.middleware import RequestIDMiddleware
 from app.core.tokens import count_text_tokens
+from app.db.session import create_db_engine_and_sessionmaker
 
 
 def create_app(
     settings: Settings | None = None,
     models_config: ModelsConfig | None = None,
     http_client: httpx.AsyncClient | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    redis_client: Redis | None = None,
 ) -> FastAPI:
     """Build and return the configured FastAPI application."""
     resolved_settings = settings or Settings()
     configure_logging(resolved_settings.log_level)
+
+    if resolved_settings.admin_token == DEFAULT_ADMIN_TOKEN_PLACEHOLDER:
+        get_logger(__name__).warning(
+            "insecure_admin_token_placeholder",
+            message=(
+                "ADMIN_TOKEN is set to the .env.example placeholder; "
+                "replace it with a strong random secret"
+            ),
+        )
 
     resolved_models = (
         models_config
@@ -34,6 +54,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         count_text_tokens("warmup")
+
         owns_client = http_client is None
         client = (
             http_client
@@ -44,11 +65,33 @@ def create_app(
             )
         )
         application.state.http_client = client
+
+        owns_db = session_factory is None
+        db_engine = None
+        if session_factory is not None:
+            application.state.session_factory = session_factory
+        else:
+            db_engine, sf = create_db_engine_and_sessionmaker(resolved_settings.database_url)
+            application.state.db_engine = db_engine
+            application.state.session_factory = sf
+
+        owns_redis = redis_client is None
+        r_client = (
+            redis_client
+            if redis_client is not None
+            else Redis.from_url(resolved_settings.redis_url, decode_responses=True)
+        )
+        application.state.redis_client = r_client
+
         try:
             yield
         finally:
             if owns_client:
                 await client.aclose()
+            if owns_redis:
+                await r_client.aclose()
+            if owns_db and db_engine is not None:
+                await db_engine.dispose()
 
     application = FastAPI(
         title="LLM Gateway",
@@ -63,12 +106,17 @@ def create_app(
     application.state.models_config = resolved_models
     if http_client is not None:
         application.state.http_client = http_client
+    if session_factory is not None:
+        application.state.session_factory = session_factory
+    if redis_client is not None:
+        application.state.redis_client = redis_client
 
     application.add_middleware(RequestIDMiddleware)
     register_error_handlers(application)
     application.include_router(health_router)
     application.include_router(models_router)
     application.include_router(chat_router)
+    application.include_router(admin_router)
     return application
 
 

@@ -1,18 +1,36 @@
 """Unit tests for provider adapters, GET /v1/models, and non-streaming proxy."""
 
 import json
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.core.auth import AuthenticatedKey, require_api_key
 from app.core.config import AliasConfig, CandidateConfig, ModelsConfig, Settings
 from app.main import create_app
 from app.providers import OpenAICompatProvider, ProviderError
 from mock_llm.config import MockSettings
 from mock_llm.main import create_app as create_mock_app
+
+
+def _with_test_auth(app: FastAPI) -> FastAPI:
+    key = AuthenticatedKey(
+        id=uuid.UUID("00000000-0000-0000-0000-000000000001"),
+        name="test-key",
+        key_prefix="gw_live_test",
+        rpm_limit=60,
+        tpm_limit=100_000,
+        daily_budget_usd=None,
+        cache_namespace="test",
+        is_active=True,
+    )
+    app.dependency_overrides[require_api_key] = lambda: key
+    return app
 
 
 def _make_gateway_with_mock_asgi(
@@ -22,15 +40,17 @@ def _make_gateway_with_mock_asgi(
     mock_app = create_mock_app(mock_settings or MockSettings(output_tokens=8))
     transport = httpx.ASGITransport(app=mock_app)
     shared_client = httpx.AsyncClient(transport=transport)
-    app = create_app(
-        settings=gateway_settings or Settings(_env_file=None),
-        http_client=shared_client,
+    app = _with_test_auth(
+        create_app(
+            settings=gateway_settings or Settings(_env_file=None),
+            http_client=shared_client,
+        )
     )
     return TestClient(app), shared_client
 
 
 def test_list_models_returns_openai_format() -> None:
-    app = create_app(Settings(_env_file=None))
+    app = _with_test_auth(create_app(Settings(_env_file=None)))
     with TestClient(app) as client:
         resp = client.get("/v1/models")
 
@@ -116,7 +136,9 @@ async def test_unknown_request_fields_and_provider_auth_pass_through() -> None:
         provider_openai_api_key="sk-test-openai-secret",
         provider_openai_base_url="https://api.openai.com/v1",
     )
-    app = create_app(settings=settings, models_config=models, http_client=shared_client)
+    app = _with_test_auth(
+        create_app(settings=settings, models_config=models, http_client=shared_client)
+    )
 
     try:
         with TestClient(app) as client:
@@ -208,7 +230,9 @@ async def test_proxy_error_cases() -> None:
         raise httpx.ReadTimeout("timed out")
 
     timeout_shared = httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler))
-    timeout_app = create_app(Settings(_env_file=None), http_client=timeout_shared)
+    timeout_app = _with_test_auth(
+        create_app(Settings(_env_file=None), http_client=timeout_shared)
+    )
     try:
         with TestClient(timeout_app) as client:
             resp = client.post(
@@ -229,9 +253,11 @@ async def test_chunked_body_limit_stops_early_and_exact_limit_succeeds() -> None
 
     mock_app = create_mock_app(MockSettings(output_tokens=4))
     upstream_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock_app))
-    gateway_app = create_app(
-        settings=Settings(_env_file=None, max_request_body_bytes=exact_limit),
-        http_client=upstream_client,
+    gateway_app = _with_test_auth(
+        create_app(
+            settings=Settings(_env_file=None, max_request_body_bytes=exact_limit),
+            http_client=upstream_client,
+        )
     )
 
     try:
@@ -309,7 +335,7 @@ async def test_upstream_error_mapping(
         )
 
     shared_client = httpx.AsyncClient(transport=httpx.MockTransport(error_handler))
-    app = create_app(Settings(_env_file=None), http_client=shared_client)
+    app = _with_test_auth(create_app(Settings(_env_file=None), http_client=shared_client))
 
     try:
         # Verify ProviderError preserves retryable flag

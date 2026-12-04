@@ -4,17 +4,36 @@ import asyncio
 import io
 import json
 import logging
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.core.auth import AuthenticatedKey, require_api_key
 from app.core.config import Settings
 from app.main import create_app
 from app.pipeline.streaming import SSEAccumulator
 from mock_llm.config import MockSettings
 from mock_llm.main import create_app as create_mock_app
+
+
+def _make_gateway_app(http_client: httpx.AsyncClient) -> FastAPI:
+    app = create_app(Settings(_env_file=None), http_client=http_client)
+    key = AuthenticatedKey(
+        id=uuid.UUID("00000000-0000-0000-0000-000000000001"),
+        name="test-key",
+        key_prefix="gw_live_test",
+        rpm_limit=60,
+        tpm_limit=100_000,
+        daily_budget_usd=None,
+        cache_namespace="test",
+        is_active=True,
+    )
+    app.dependency_overrides[require_api_key] = lambda: key
+    return app
 
 
 def _capture_json_logs() -> io.StringIO:
@@ -64,7 +83,7 @@ def _make_asgi_scope(body: bytes) -> dict[str, Any]:
 async def test_streaming_pass_through_against_mock_llm() -> None:
     mock_app = create_mock_app(MockSettings(output_tokens=6))
     shared_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock_app))
-    gateway_app = create_app(Settings(_env_file=None), http_client=shared_client)
+    gateway_app = _make_gateway_app(shared_client)
     log_stream = _capture_json_logs()
 
     try:
@@ -136,7 +155,7 @@ async def test_streaming_forwards_chunks_immediately_without_buffering() -> None
         )
 
     shared_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    gateway_app = create_app(Settings(_env_file=None), http_client=shared_client)
+    gateway_app = _make_gateway_app(shared_client)
 
     body = json.dumps(
         {"model": "fast", "messages": [{"role": "user", "content": "hi"}], "stream": True}
@@ -210,7 +229,7 @@ async def test_client_disconnect_cancels_upstream_stream() -> None:
         )
 
     shared_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    gateway_app = create_app(Settings(_env_file=None), http_client=shared_client)
+    gateway_app = _make_gateway_app(shared_client)
     log_stream = _capture_json_logs()
 
     body = json.dumps(
@@ -266,7 +285,7 @@ async def test_client_disconnect_cancels_upstream_stream() -> None:
 async def test_streaming_captures_usage_when_present_and_estimates_when_absent() -> None:
     mock_app = create_mock_app(MockSettings(output_tokens=5))
     shared_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock_app))
-    gateway_app = create_app(Settings(_env_file=None), http_client=shared_client)
+    gateway_app = _make_gateway_app(shared_client)
     log_stream = _capture_json_logs()
 
     try:
@@ -326,7 +345,7 @@ async def test_streaming_pre_stream_and_mid_stream_errors() -> None:
     # 1. Pre-stream upstream 500 -> returns HTTP 502 JSON, not SSE
     mock_err_app = create_mock_app(MockSettings(error_rate=1.0))
     err_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=mock_err_app))
-    gateway_err_app = create_app(Settings(_env_file=None), http_client=err_client)
+    gateway_err_app = _make_gateway_app(err_client)
     try:
         with TestClient(gateway_err_app) as client:
             resp = client.post(
@@ -366,7 +385,7 @@ async def test_streaming_pre_stream_and_mid_stream_errors() -> None:
         )
 
     mid_client = httpx.AsyncClient(transport=httpx.MockTransport(mid_fail_handler))
-    gateway_mid_app = create_app(Settings(_env_file=None), http_client=mid_client)
+    gateway_mid_app = _make_gateway_app(mid_client)
     try:
         async with (
             httpx.AsyncClient(
@@ -413,7 +432,7 @@ async def test_upstream_ends_without_done_emits_stream_incomplete() -> None:
         )
 
     shared_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    gateway_app = create_app(Settings(_env_file=None), http_client=shared_client)
+    gateway_app = _make_gateway_app(shared_client)
     log_stream = _capture_json_logs()
 
     try:
