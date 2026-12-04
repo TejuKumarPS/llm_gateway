@@ -1,0 +1,251 @@
+"""Prometheus metrics definitions and bounded-cardinality label helpers."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+import structlog
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+
+from app.core.config import ModelsConfig
+
+logger = structlog.get_logger(__name__)
+
+OVERHEAD_BUCKETS = (
+    0.0005,
+    0.001,
+    0.002,
+    0.005,
+    0.0075,
+    0.01,
+    0.02,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    2.0,
+)
+
+DURATION_BUCKETS = (
+    0.005,
+    0.01,
+    0.025,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    2.5,
+    5.0,
+    10.0,
+    20.0,
+    30.0,
+    45.0,
+    60.0,
+)
+
+_KNOWN_PROVIDERS = frozenset({"mock", "openai", "groq", "none"})
+_KNOWN_CACHE_STATUSES = frozenset({"HIT-EXACT", "HIT-SEMANTIC", "MISS", "BYPASS"})
+_KNOWN_RATE_LIMIT_REASONS = frozenset({"rpm", "tpm", "both", "budget"})
+_KNOWN_UPSTREAM_ERROR_TYPES = frozenset(
+    {
+        "upstream_error",
+        "gateway_timeout",
+        "bad_request",
+        "invalid_request",
+        "upstream_auth_error",
+        "provider_not_configured",
+        "stream_interrupted",
+        "stream_incomplete",
+        "missing_done",
+    }
+)
+
+
+def sanitize_model_label(requested_model: str | None, models_config: ModelsConfig) -> str:
+    """Map known configured model aliases to themselves and any unknown string to `'unknown'`."""
+    if requested_model and models_config.get_alias(requested_model) is not None:
+        return requested_model
+    return "unknown"
+
+
+def sanitize_provider_label(provider_name: str | None, models_config: ModelsConfig) -> str:
+    """Restrict `provider` label to configured providers, `'none'`, or `'unknown'`."""
+    if not provider_name:
+        return "none"
+    if provider_name in _KNOWN_PROVIDERS or provider_name in models_config.providers:
+        return provider_name
+    for alias in models_config.aliases.values():
+        if any(c.provider == provider_name for c in alias.candidates):
+            return provider_name
+    return "unknown"
+
+
+def sanitize_cache_label(cache_status: str | None) -> str:
+    """Restrict `cache` label to valid spec cache status values."""
+    if cache_status in _KNOWN_CACHE_STATUSES:
+        return cache_status
+    return "BYPASS"
+
+
+@contextmanager
+def _safe_record(metric_name: str) -> Iterator[None]:
+    """Catch and log any metrics error so telemetry never breaks a client request."""
+    try:
+        yield
+    except Exception as exc:
+        logger.warning("metrics_record_failed", metric=metric_name, error=str(exc))
+
+
+class GatewayMetrics:
+    """Per-app Prometheus metrics registry implementing spec section 10."""
+
+    def __init__(self, registry: CollectorRegistry | None = None) -> None:
+        self.registry = registry or CollectorRegistry()
+
+        self.requests_total = Counter(
+            "gw_requests_total",
+            "Total gateway requests by HTTP status, cache status, provider, and model alias.",
+            labelnames=("status", "cache", "provider", "model"),
+            registry=self.registry,
+        )
+        self.request_duration_seconds = Histogram(
+            "gw_request_duration_seconds",
+            "End-to-end request duration in seconds.",
+            buckets=DURATION_BUCKETS,
+            registry=self.registry,
+        )
+        self.overhead_seconds = Histogram(
+            "gw_overhead_seconds",
+            "Gateway processing overhead excluding upstream latency in seconds.",
+            buckets=OVERHEAD_BUCKETS,
+            registry=self.registry,
+        )
+        self.ttfb_seconds = Histogram(
+            "gw_ttfb_seconds",
+            "Time to first response byte/chunk for streaming responses in seconds.",
+            buckets=DURATION_BUCKETS,
+            registry=self.registry,
+        )
+        self.tokens_total = Counter(
+            "gw_tokens_total",
+            "Total tokens processed by direction (prompt/completion) and model alias.",
+            labelnames=("direction", "model"),
+            registry=self.registry,
+        )
+        self.cost_usd_total = Counter(
+            "gw_cost_usd_total",
+            "Total computed/virtual USD cost by model alias.",
+            labelnames=("model",),
+            registry=self.registry,
+        )
+        self.rate_limited_total = Counter(
+            "gw_rate_limited_total",
+            "Total rate-limited or over-budget requests by rejection reason.",
+            labelnames=("reason",),
+            registry=self.registry,
+        )
+        self.circuit_state = Gauge(
+            "gw_circuit_state",
+            "Circuit breaker state per (provider, model): 0=closed, 1=open, 2=half-open.",
+            labelnames=("provider", "model"),
+            registry=self.registry,
+        )
+        self.upstream_errors_total = Counter(
+            "gw_upstream_errors_total",
+            "Total upstream provider errors by provider and bounded error type.",
+            labelnames=("provider", "type"),
+            registry=self.registry,
+        )
+
+        # Internal resilience & backpressure counters (S10 & S12)
+        self.log_dropped_total = Counter(
+            "gw_log_dropped_total",
+            "Total request log entries dropped because the async log queue was full.",
+            registry=self.registry,
+        )
+        self.log_write_failed_total = Counter(
+            "gw_log_write_failed_total",
+            "Total request log entries dropped after Postgres batch write retries exhausted.",
+            registry=self.registry,
+        )
+        self.rate_limit_fail_open_total = Counter(
+            "gw_rate_limit_fail_open_total",
+            "Total requests admitted via rate-limiter fail-open while Redis was unavailable.",
+            registry=self.registry,
+        )
+
+    def record_request(
+        self,
+        *,
+        status: int,
+        cache: str,
+        provider: str,
+        model: str,
+        duration_seconds: float,
+        overhead_seconds: float | None = None,
+    ) -> None:
+        """Record request count, total duration, and optional gateway overhead."""
+        with _safe_record("gw_requests_total"):
+            self.requests_total.labels(
+                status=str(status),
+                cache=sanitize_cache_label(cache),
+                provider=provider,
+                model=model,
+            ).inc()
+        with _safe_record("gw_request_duration_seconds"):
+            self.request_duration_seconds.observe(max(0.0, duration_seconds))
+        if overhead_seconds is not None:
+            with _safe_record("gw_overhead_seconds"):
+                self.overhead_seconds.observe(max(0.0, overhead_seconds))
+
+    def record_ttfb(self, ttfb_seconds: float) -> None:
+        """Record streaming time-to-first-byte/chunk."""
+        with _safe_record("gw_ttfb_seconds"):
+            self.ttfb_seconds.observe(max(0.0, ttfb_seconds))
+
+    def record_tokens(self, *, model: str, prompt_tokens: int, completion_tokens: int) -> None:
+        """Record prompt and completion token counts."""
+        with _safe_record("gw_tokens_total"):
+            if prompt_tokens > 0:
+                self.tokens_total.labels(direction="prompt", model=model).inc(prompt_tokens)
+            if completion_tokens > 0:
+                self.tokens_total.labels(direction="completion", model=model).inc(
+                    completion_tokens
+                )
+
+    def record_cost(self, *, model: str, cost_usd: float) -> None:
+        """Record virtual or list USD cost for a model alias."""
+        if cost_usd > 0:
+            with _safe_record("gw_cost_usd_total"):
+                self.cost_usd_total.labels(model=model).inc(cost_usd)
+
+    def record_rate_limited(self, *, reason: str) -> None:
+        """Record a 429 rate-limit rejection by bounded reason."""
+        bounded_reason = reason if reason in _KNOWN_RATE_LIMIT_REASONS else "unknown"
+        with _safe_record("gw_rate_limited_total"):
+            self.rate_limited_total.labels(reason=bounded_reason).inc()
+
+    def record_upstream_error(self, *, provider: str, error_type: str | None) -> None:
+        """Record an upstream provider failure by provider and bounded error type."""
+        bounded_type = error_type if error_type in _KNOWN_UPSTREAM_ERROR_TYPES else "unknown"
+        with _safe_record("gw_upstream_errors_total"):
+            self.upstream_errors_total.labels(provider=provider, type=bounded_type).inc()
+
+    def inc_log_dropped(self, amount: int = 1) -> None:
+        """Increment Prometheus dropped-logs counter."""
+        if amount > 0:
+            with _safe_record("gw_log_dropped_total"):
+                self.log_dropped_total.inc(amount)
+
+    def inc_log_write_failed(self, amount: int = 1) -> None:
+        """Increment Prometheus failed-log-writes counter."""
+        if amount > 0:
+            with _safe_record("gw_log_write_failed_total"):
+                self.log_write_failed_total.inc(amount)
+
+    def inc_rate_limit_fail_open(self, amount: int = 1) -> None:
+        """Increment Prometheus rate-limiter fail-open counter."""
+        if amount > 0:
+            with _safe_record("gw_rate_limit_fail_open_total"):
+                self.rate_limit_fail_open_total.inc(amount)

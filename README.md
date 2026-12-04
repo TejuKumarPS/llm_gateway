@@ -25,6 +25,7 @@ curl http://localhost:8001/healthz
 ### Endpoints (implemented so far)
 
 - `GET /healthz` — liveness check
+- `GET /metrics` — Prometheus text exposition metrics (protected by `ADMIN_TOKEN` by default; set `METRICS_PUBLIC=true` only on internal networks)
 - `GET /v1/models` — list configured model aliases in OpenAI format (Bearer API key auth)
 - `POST /v1/chat/completions` — streaming SSE and non-streaming proxy pass-through to configured providers (`mock`, OpenAI-compatible; Bearer API key auth, per-key atomic RPM + TPM token bucket rate limiting with admission token reservation and post-completion refund). Successful positive-limit and `429` responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Remaining-Requests`, `X-RateLimit-Limit-Tokens`, `X-RateLimit-Remaining-Tokens` (post-refund on non-streaming responses; post-reservation / pre-refund on streaming responses because headers precede the stream body), and `X-RateLimit-Reset` (Unix epoch seconds from the Redis server clock), and `429` responses include `Retry-After` (seconds until the next token refills). Keys with `rpm_limit=0` or `tpm_limit=0` are unlimited for that dimension. Note: because TPM admission reserves `prompt_estimate + max_tokens` (or `DEFAULT_MAX_TOKENS=1024` when omitted) until the response completes, clients should set `max_tokens` explicitly on short requests to avoid temporarily reserving a large share of their TPM bucket.
 - `POST / GET / PATCH / DELETE /admin/keys` — API key management protected by `ADMIN_TOKEN`

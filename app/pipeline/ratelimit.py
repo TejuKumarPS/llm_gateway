@@ -2,6 +2,7 @@
 
 import math
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -262,8 +263,9 @@ def tpm_bucket_key(key_id: uuid.UUID | str) -> str:
 class FailOpenCounter:
     """In-process metric-ready counter incremented whenever rate limiting fails open."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_inc: Callable[[int], None] | None = None) -> None:
         self._value = 0
+        self._on_inc = on_inc
 
     @property
     def value(self) -> int:
@@ -273,6 +275,8 @@ class FailOpenCounter:
     def inc(self, amount: int = 1) -> int:
         """Increment counter by `amount` and return the updated value."""
         self._value += amount
+        if self._on_inc is not None:
+            self._on_inc(amount)
         return self._value
 
     def reset(self) -> None:

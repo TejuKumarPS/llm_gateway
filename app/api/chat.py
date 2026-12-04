@@ -24,6 +24,7 @@ from app.core.errors import (
 )
 from app.core.tokens import count_text_tokens, estimate_messages_tokens
 from app.db.log_writer import RequestLogWriter, make_log_entry
+from app.metrics import GatewayMetrics, sanitize_model_label, sanitize_provider_label
 from app.pipeline.ratelimit import RPMRateLimiter
 from app.pipeline.streaming import StreamOutcome, stream_upstream_sse
 from app.providers import ProviderError, build_provider
@@ -218,8 +219,35 @@ async def chat_completions(
         RPMRateLimiter()
     )
     log_writer: RequestLogWriter | None = getattr(request.app.state, "log_writer", None)
+    metrics: GatewayMetrics | None = getattr(request.app.state, "metrics", None)
 
-    payload = await _parse_chat_request(request, settings.max_request_body_bytes)
+    try:
+        payload = await _parse_chat_request(request, settings.max_request_body_bytes)
+    except PayloadTooLargeError:
+        if metrics is not None:
+            metrics.record_request(
+                status=413,
+                cache="BYPASS",
+                provider="none",
+                model="unknown",
+                duration_seconds=time.perf_counter() - req_start,
+                overhead_seconds=time.perf_counter() - req_start,
+            )
+        raise
+    except (GatewayError, RequestValidationError) as exc:
+        if metrics is not None:
+            status = exc.status_code if isinstance(exc, GatewayError) else 400
+            metrics.record_request(
+                status=status,
+                cache="BYPASS",
+                provider="none",
+                model="unknown",
+                duration_seconds=time.perf_counter() - req_start,
+                overhead_seconds=time.perf_counter() - req_start,
+            )
+        raise
+
+    safe_model = sanitize_model_label(payload.model, models_config)
     raw_messages = [msg.model_dump() for msg in payload.messages]
     prompt_estimate = estimate_messages_tokens(raw_messages)
     max_tokens_reserve = (
@@ -234,6 +262,17 @@ async def chat_completions(
     )
     if not rl_result.allowed:
         err = RateLimitError(headers=rl_result.headers(include_retry_after=True))
+        elapsed_s = time.perf_counter() - req_start
+        if metrics is not None:
+            metrics.record_rate_limited(reason=rl_result.rejected_by or "unknown")
+            metrics.record_request(
+                status=err.status_code,
+                cache="BYPASS",
+                provider="none",
+                model=safe_model,
+                duration_seconds=elapsed_s,
+                overhead_seconds=elapsed_s,
+            )
         _enqueue_request_log(
             log_writer,
             request=request,
@@ -248,7 +287,7 @@ async def chat_completions(
             completion_tokens=0,
             tokens_estimated=False,
             cost_usd=Decimal("0"),
-            latency_ms=(time.perf_counter() - req_start) * 1000.0,
+            latency_ms=elapsed_s * 1000.0,
             error_type=err.code,
         )
         raise err
@@ -273,6 +312,16 @@ async def chat_completions(
         )
     except GatewayError as exc:
         await _refund_reserved(0)
+        elapsed_s = time.perf_counter() - req_start
+        if metrics is not None:
+            metrics.record_request(
+                status=exc.status_code,
+                cache="BYPASS",
+                provider="none",
+                model=safe_model,
+                duration_seconds=elapsed_s,
+                overhead_seconds=elapsed_s,
+            )
         _enqueue_request_log(
             log_writer,
             request=request,
@@ -287,7 +336,7 @@ async def chat_completions(
             completion_tokens=0,
             tokens_estimated=False,
             cost_usd=Decimal("0"),
-            latency_ms=(time.perf_counter() - req_start) * 1000.0,
+            latency_ms=elapsed_s * 1000.0,
             error_type=exc.code or exc.error_type,
         )
         raise
@@ -295,6 +344,7 @@ async def chat_completions(
         await _refund_reserved(0)
         raise
 
+    safe_provider = sanitize_provider_label(candidate.provider, models_config)
     upstream_payload = payload.model_dump(exclude_unset=True)
     upstream_payload["model"] = candidate.model
     gateway_headers = {
@@ -319,11 +369,26 @@ async def chat_completions(
             upstream_payload["stream_options"] = merged_options
             strip_usage_chunk = True
 
+        pre_stream_overhead_s = time.perf_counter() - req_start
         try:
             upstream_stream = await provider.stream_chat_completion(upstream_payload)
         except ProviderError as exc:
             await _refund_reserved(0)
             mapped = _map_provider_error(exc)
+            elapsed_s = time.perf_counter() - req_start
+            if metrics is not None:
+                metrics.record_upstream_error(
+                    provider=safe_provider,
+                    error_type=mapped.code or mapped.error_type,
+                )
+                metrics.record_request(
+                    status=mapped.status_code,
+                    cache="MISS",
+                    provider=safe_provider,
+                    model=safe_model,
+                    duration_seconds=elapsed_s,
+                    overhead_seconds=pre_stream_overhead_s,
+                )
             _enqueue_request_log(
                 log_writer,
                 request=request,
@@ -338,7 +403,7 @@ async def chat_completions(
                 completion_tokens=0,
                 tokens_estimated=False,
                 cost_usd=Decimal("0"),
-                latency_ms=(time.perf_counter() - req_start) * 1000.0,
+                latency_ms=elapsed_s * 1000.0,
                 error_type=mapped.code or mapped.error_type,
             )
             raise mapped from exc
@@ -346,6 +411,16 @@ async def chat_completions(
         if await request.is_disconnected():
             await upstream_stream.aclose()
             await _refund_reserved(0)
+            elapsed_s = time.perf_counter() - req_start
+            if metrics is not None:
+                metrics.record_request(
+                    status=499,
+                    cache="MISS",
+                    provider=safe_provider,
+                    model=safe_model,
+                    duration_seconds=elapsed_s,
+                    overhead_seconds=pre_stream_overhead_s,
+                )
             _enqueue_request_log(
                 log_writer,
                 request=request,
@@ -360,7 +435,7 @@ async def chat_completions(
                 completion_tokens=0,
                 tokens_estimated=True,
                 cost_usd=Decimal("0"),
-                latency_ms=(time.perf_counter() - req_start) * 1000.0,
+                latency_ms=elapsed_s * 1000.0,
                 error_type="client_disconnected",
             )
             return Response(status_code=499)
@@ -374,6 +449,29 @@ async def chat_completions(
             error_type = outcome.stream_error or (
                 "client_disconnected" if outcome.cancelled else None
             )
+            total_s = time.perf_counter() - req_start
+            if metrics is not None:
+                metrics.record_request(
+                    status=200,
+                    cache="MISS",
+                    provider=safe_provider,
+                    model=safe_model,
+                    duration_seconds=total_s,
+                    overhead_seconds=pre_stream_overhead_s,
+                )
+                if outcome.ttfb_ms is not None:
+                    metrics.record_ttfb(outcome.ttfb_ms / 1000.0)
+                metrics.record_tokens(
+                    model=safe_model,
+                    prompt_tokens=usage.prompt_tokens,
+                    completion_tokens=usage.completion_tokens,
+                )
+                metrics.record_cost(model=safe_model, cost_usd=float(cost_usd))
+                if outcome.stream_error:
+                    metrics.record_upstream_error(
+                        provider=safe_provider,
+                        error_type=outcome.stream_error_code or outcome.stream_error,
+                    )
             _enqueue_request_log(
                 log_writer,
                 request=request,
@@ -388,7 +486,7 @@ async def chat_completions(
                 completion_tokens=usage.completion_tokens,
                 tokens_estimated=usage.tokens_estimated,
                 cost_usd=cost_usd,
-                latency_ms=(time.perf_counter() - req_start) * 1000.0,
+                latency_ms=total_s * 1000.0,
                 ttfb_ms=outcome.ttfb_ms,
                 error_type=error_type,
             )
@@ -407,11 +505,28 @@ async def chat_completions(
             headers={"Cache-Control": "no-cache", **gateway_headers},
         )
 
+    upstream_start = time.perf_counter()
     try:
         result = await provider.chat_completion(upstream_payload)
     except ProviderError as exc:
+        upstream_elapsed = time.perf_counter() - upstream_start
         await _refund_reserved(0)
         mapped = _map_provider_error(exc)
+        total_s = time.perf_counter() - req_start
+        overhead_s = max(0.0, total_s - upstream_elapsed)
+        if metrics is not None:
+            metrics.record_upstream_error(
+                provider=safe_provider,
+                error_type=mapped.code or mapped.error_type,
+            )
+            metrics.record_request(
+                status=mapped.status_code,
+                cache="MISS",
+                provider=safe_provider,
+                model=safe_model,
+                duration_seconds=total_s,
+                overhead_seconds=overhead_s,
+            )
         _enqueue_request_log(
             log_writer,
             request=request,
@@ -426,11 +541,12 @@ async def chat_completions(
             completion_tokens=0,
             tokens_estimated=False,
             cost_usd=Decimal("0"),
-            latency_ms=(time.perf_counter() - req_start) * 1000.0,
+            latency_ms=total_s * 1000.0,
             error_type=mapped.code or mapped.error_type,
         )
         raise mapped from exc
 
+    upstream_elapsed = time.perf_counter() - upstream_start
     prompt_tokens, completion_tokens, tokens_estimated = _extract_completion_usage(
         result, raw_messages
     )
@@ -444,6 +560,24 @@ async def chat_completions(
     cost_usd = pricing_config.compute_cost_usd(
         candidate.model, prompt_tokens, completion_tokens
     )
+    total_s = time.perf_counter() - req_start
+    overhead_s = max(0.0, total_s - upstream_elapsed)
+    if metrics is not None:
+        metrics.record_request(
+            status=200,
+            cache="MISS",
+            provider=safe_provider,
+            model=safe_model,
+            duration_seconds=total_s,
+            overhead_seconds=overhead_s,
+        )
+        metrics.record_tokens(
+            model=safe_model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+        metrics.record_cost(model=safe_model, cost_usd=float(cost_usd))
+
     _enqueue_request_log(
         log_writer,
         request=request,
@@ -458,6 +592,6 @@ async def chat_completions(
         completion_tokens=completion_tokens,
         tokens_estimated=tokens_estimated,
         cost_usd=cost_usd,
-        latency_ms=(time.perf_counter() - req_start) * 1000.0,
+        latency_ms=total_s * 1000.0,
     )
     return JSONResponse(status_code=200, content=result, headers=gateway_headers)

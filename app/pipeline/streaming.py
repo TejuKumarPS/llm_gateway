@@ -38,6 +38,7 @@ class StreamOutcome:
     finish_reason: str | None
     cancelled: bool
     stream_error: str | None
+    stream_error_code: str | None = None
 
 
 class SSEAccumulator:
@@ -224,6 +225,7 @@ async def stream_upstream_sse(
     ttfb_ms: float | None = None
     cancelled = False
     stream_error: str | None = None
+    stream_error_code: str | None = None
     event_buffer = b""
 
     try:
@@ -263,6 +265,7 @@ async def stream_upstream_sse(
             accumulator.flush()
             if not accumulator.saw_done and not await request.is_disconnected():
                 stream_error = "missing_done"
+                stream_error_code = "missing_done"
                 yield _format_sse_error(
                     "Upstream stream ended without [DONE]",
                     code="stream_incomplete",
@@ -272,6 +275,7 @@ async def stream_upstream_sse(
         raise
     except ProviderError as exc:
         stream_error = exc.message
+        stream_error_code = "gateway_timeout" if exc.status_code == 504 else "stream_interrupted"
         yield _format_sse_error(exc.message, code="stream_interrupted")
     finally:
         usage, _ = accumulator.finalize(messages_payload)
@@ -283,6 +287,7 @@ async def stream_upstream_sse(
             finish_reason=accumulator.finish_reason,
             cancelled=cancelled,
             stream_error=stream_error,
+            stream_error_code=stream_error_code,
         )
         # Shield cleanup and completion callbacks so client disconnects still refund & log.
         with anyio.CancelScope(shield=True):

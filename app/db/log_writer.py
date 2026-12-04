@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -18,8 +19,9 @@ logger = structlog.get_logger(__name__)
 class _MonotonicCounter:
     """In-process metric-ready counter."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_inc: Callable[[int], None] | None = None) -> None:
         self._value = 0
+        self._on_inc = on_inc
 
     @property
     def value(self) -> int:
@@ -29,6 +31,8 @@ class _MonotonicCounter:
     def inc(self, amount: int = 1) -> int:
         """Increment counter by `amount` and return the new total."""
         self._value += amount
+        if self._on_inc is not None:
+            self._on_inc(amount)
         return self._value
 
     def reset(self) -> None:

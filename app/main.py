@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.api.admin import router as admin_router
 from app.api.chat import router as chat_router
 from app.api.health import router as health_router
+from app.api.metrics import router as metrics_router
 from app.api.models import router as models_router
 from app.core.config import (
     DEFAULT_ADMIN_TOKEN_PLACEHOLDER,
@@ -25,9 +26,10 @@ from app.core.logging import configure_logging, get_logger
 from app.core.middleware import RequestIDMiddleware
 from app.core.redis_backoff import RedisBackoff
 from app.core.tokens import count_text_tokens
-from app.db.log_writer import RequestLogWriter
+from app.db.log_writer import DroppedLogsCounter, RequestLogWriter, _MonotonicCounter
 from app.db.session import create_db_engine_and_sessionmaker
-from app.pipeline.ratelimit import RPMRateLimiter
+from app.metrics import GatewayMetrics
+from app.pipeline.ratelimit import FailOpenCounter, RPMRateLimiter
 
 
 def create_app(
@@ -38,6 +40,7 @@ def create_app(
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     redis_client: Redis | None = None,
     log_writer: RequestLogWriter | None = None,
+    metrics: GatewayMetrics | None = None,
 ) -> FastAPI:
     """Build and return the configured FastAPI application."""
     resolved_settings = settings or Settings()
@@ -107,6 +110,10 @@ def create_app(
             else RequestLogWriter(
                 application.state.session_factory,
                 maxsize=resolved_settings.log_queue_maxsize,
+                dropped_counter=DroppedLogsCounter(on_inc=resolved_metrics.inc_log_dropped),
+                failed_writes_counter=_MonotonicCounter(
+                    on_inc=resolved_metrics.inc_log_write_failed
+                ),
             )
         )
         application.state.log_writer = writer
@@ -133,12 +140,17 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    resolved_metrics = metrics or GatewayMetrics()
     redis_backoff = RedisBackoff(backoff_seconds=resolved_settings.redis_fail_backoff_seconds)
     application.state.settings = resolved_settings
     application.state.models_config = resolved_models
     application.state.pricing_config = resolved_pricing
+    application.state.metrics = resolved_metrics
     application.state.redis_backoff = redis_backoff
-    application.state.rate_limiter = RPMRateLimiter(backoff=redis_backoff)
+    application.state.rate_limiter = RPMRateLimiter(
+        fail_open_counter=FailOpenCounter(on_inc=resolved_metrics.inc_rate_limit_fail_open),
+        backoff=redis_backoff,
+    )
     if log_writer is not None:
         application.state.log_writer = log_writer
     if http_client is not None:
@@ -151,6 +163,7 @@ def create_app(
     application.add_middleware(RequestIDMiddleware)
     register_error_handlers(application)
     application.include_router(health_router)
+    application.include_router(metrics_router)
     application.include_router(models_router)
     application.include_router(chat_router)
     application.include_router(admin_router)
