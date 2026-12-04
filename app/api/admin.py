@@ -30,7 +30,7 @@ class CreateKeyRequest(BaseModel):
     """Payload to issue a new client API key."""
 
     name: str = Field(min_length=1, max_length=128)
-    rpm_limit: int = Field(default=60, ge=1)
+    rpm_limit: int = Field(default=60, ge=0)
     tpm_limit: int = Field(default=100_000, ge=1)
     daily_budget_usd: float | None = Field(default=None, gt=0)
     cache_namespace: str | None = Field(default=None, min_length=1, max_length=128)
@@ -40,7 +40,7 @@ class UpdateKeyRequest(BaseModel):
     """Payload to update limits, namespace, or activation status of an API key."""
 
     name: str | None = Field(default=None, min_length=1, max_length=128)
-    rpm_limit: int | None = Field(default=None, ge=1)
+    rpm_limit: int | None = Field(default=None, ge=0)
     tpm_limit: int | None = Field(default=None, ge=1)
     daily_budget_usd: float | None = Field(default=None, gt=0)
     cache_namespace: str | None = Field(default=None, min_length=1, max_length=128)

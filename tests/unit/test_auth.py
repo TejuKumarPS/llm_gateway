@@ -50,6 +50,11 @@ class FakeRedis:
                 deleted += 1
         return deleted
 
+    async def eval(
+        self, _script: str, _numkeys: int, _key: str, capacity: int, *_args: object
+    ) -> list[int]:
+        return [1, max(0, int(capacity) - 1), 0, 9_999_999_999]
+
     async def aclose(self) -> None:
         return None
 
@@ -321,6 +326,9 @@ class DownRedis:
         raise RedisConnectionError("Connection refused")
 
     async def delete(self, *_keys: str) -> int:
+        raise RedisConnectionError("Connection refused")
+
+    async def eval(self, *_args: object) -> list[int]:
         raise RedisConnectionError("Connection refused")
 
     async def aclose(self) -> None:

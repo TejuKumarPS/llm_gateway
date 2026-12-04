@@ -21,8 +21,10 @@ from app.core.config import (
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging, get_logger
 from app.core.middleware import RequestIDMiddleware
+from app.core.redis_backoff import RedisBackoff
 from app.core.tokens import count_text_tokens
 from app.db.session import create_db_engine_and_sessionmaker
+from app.pipeline.ratelimit import RPMRateLimiter
 
 
 def create_app(
@@ -79,7 +81,12 @@ def create_app(
         r_client = (
             redis_client
             if redis_client is not None
-            else Redis.from_url(resolved_settings.redis_url, decode_responses=True)
+            else Redis.from_url(
+                resolved_settings.redis_url,
+                decode_responses=True,
+                socket_connect_timeout=1.0,
+                socket_timeout=1.0,
+            )
         )
         application.state.redis_client = r_client
 
@@ -102,8 +109,11 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    redis_backoff = RedisBackoff(backoff_seconds=resolved_settings.redis_fail_backoff_seconds)
     application.state.settings = resolved_settings
     application.state.models_config = resolved_models
+    application.state.redis_backoff = redis_backoff
+    application.state.rate_limiter = RPMRateLimiter(backoff=redis_backoff)
     if http_client is not None:
         application.state.http_client = http_client
     if session_factory is not None:

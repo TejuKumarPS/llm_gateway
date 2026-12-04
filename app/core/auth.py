@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.errors import AuthenticationError, PermissionDeniedError
+from app.core.redis_backoff import RedisBackoff
 from app.db.models import APIKey
 
 logger = structlog.get_logger(__name__)
@@ -141,15 +142,22 @@ async def require_api_key(request: Request) -> AuthenticatedKey:
     raw_key = _extract_bearer_token(request)
     key_hash = hash_api_key(raw_key)
     redis_client: Redis | None = getattr(request.app.state, "redis_client", None)
+    redis_backoff: RedisBackoff | None = getattr(request.app.state, "redis_backoff", None)
     cache_key = auth_cache_key(key_hash)
 
     auth_key: AuthenticatedKey | None = None
-    if redis_client is not None:
+    if redis_client is not None and not (redis_backoff is not None and redis_backoff.should_skip()):
         try:
             cached = await redis_client.get(cache_key)
+            if redis_backoff is not None:
+                redis_backoff.record_success()
             if cached is not None:
                 auth_key = AuthenticatedKey.from_cache_json(cached)
-        except (RedisError, OSError, ValueError, KeyError) as exc:
+        except (RedisError, OSError) as exc:
+            if redis_backoff is not None:
+                redis_backoff.record_failure()
+            logger.warning("auth_cache_read_failed", error=str(exc))
+        except (ValueError, KeyError) as exc:
             logger.warning("auth_cache_read_failed", error=str(exc))
 
     if auth_key is None:
@@ -165,14 +173,20 @@ async def require_api_key(request: Request) -> AuthenticatedKey:
                 row.last_used_at = datetime.now(UTC)
                 await session.commit()
 
-        if redis_client is not None:
+        if redis_client is not None and not (
+            redis_backoff is not None and redis_backoff.should_skip()
+        ):
             try:
                 await redis_client.set(
                     cache_key,
                     auth_key.to_cache_json(),
                     ex=AUTH_CACHE_TTL_SECONDS,
                 )
+                if redis_backoff is not None:
+                    redis_backoff.record_success()
             except (RedisError, OSError) as exc:
+                if redis_backoff is not None:
+                    redis_backoff.record_failure()
                 logger.warning("auth_cache_write_failed", error=str(exc))
 
     if not auth_key.is_active:

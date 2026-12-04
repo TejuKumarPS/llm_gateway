@@ -26,6 +26,7 @@ class Settings(BaseSettings):
         repr=False,
     )
     redis_url: str = Field(default="redis://redis:6379/0", repr=False)
+    redis_fail_backoff_seconds: float = Field(default=5.0, ge=0.0)
     admin_token: str = Field(default=DEFAULT_ADMIN_TOKEN_PLACEHOLDER, repr=False)
 
     @field_validator("admin_token")

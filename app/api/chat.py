@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from redis.asyncio import Redis
 
 from app.core.auth import AuthenticatedKey, require_api_key
 from app.core.config import CandidateConfig, ModelsConfig, Settings
@@ -16,8 +17,10 @@ from app.core.errors import (
     GatewayError,
     GatewayTimeoutError,
     PayloadTooLargeError,
+    RateLimitError,
     UpstreamError,
 )
+from app.pipeline.ratelimit import RPMRateLimiter
 from app.pipeline.streaming import stream_upstream_sse
 from app.providers import ProviderError, build_provider
 
@@ -125,14 +128,22 @@ def _map_provider_error(exc: ProviderError) -> GatewayError:
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
-    _api_key: Annotated[AuthenticatedKey, Depends(require_api_key)],
+    api_key: Annotated[AuthenticatedKey, Depends(require_api_key)],
 ) -> Response:
     """Proxy a streaming or non-streaming chat completion request to the resolved provider."""
     settings: Settings = request.app.state.settings
     models_config: ModelsConfig = request.app.state.models_config
     http_client: httpx.AsyncClient = request.app.state.http_client
+    redis_client: Redis | None = getattr(request.app.state, "redis_client", None)
+    rate_limiter: RPMRateLimiter = getattr(request.app.state, "rate_limiter", None) or (
+        RPMRateLimiter()
+    )
 
     payload = await _parse_chat_request(request, settings.max_request_body_bytes)
+    rl_result = await rate_limiter.check_rpm(redis_client, api_key)
+    if not rl_result.allowed:
+        raise RateLimitError(headers=rl_result.headers(include_retry_after=True))
+
     candidate = _resolve_candidate(payload.model, models_config)
     provider = build_provider(
         candidate.provider,
@@ -146,6 +157,7 @@ async def chat_completions(
     gateway_headers = {
         "X-GW-Provider": candidate.provider,
         "X-GW-Model": candidate.model,
+        **rl_result.headers(),
     }
 
     if payload.stream:

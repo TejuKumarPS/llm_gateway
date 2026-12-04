@@ -26,7 +26,7 @@ curl http://localhost:8001/healthz
 
 - `GET /healthz` — liveness check
 - `GET /v1/models` — list configured model aliases in OpenAI format (Bearer API key auth)
-- `POST /v1/chat/completions` — streaming SSE and non-streaming proxy pass-through to configured providers (`mock`, OpenAI-compatible; Bearer API key auth)
+- `POST /v1/chat/completions` — streaming SSE and non-streaming proxy pass-through to configured providers (`mock`, OpenAI-compatible; Bearer API key auth, per-key RPM token bucket rate limiting). Successful positive-limit and `429` responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Remaining-Requests`, and `X-RateLimit-Reset` (Unix epoch seconds from the Redis server clock), and `429` responses include `Retry-After` (seconds until the next token refills). Keys with `rpm_limit=0` are unlimited.
 - `POST / GET / PATCH / DELETE /admin/keys` — API key management protected by `ADMIN_TOKEN`
 
 ### Mock LLM server (`mock_llm/`)
