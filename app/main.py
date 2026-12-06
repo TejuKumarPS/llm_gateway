@@ -1,5 +1,6 @@
 """LLM Gateway - FastAPI application entry point."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -31,6 +32,12 @@ from app.db.session import create_db_engine_and_sessionmaker
 from app.metrics import GatewayMetrics
 from app.pipeline.cache import ExactCache
 from app.pipeline.ratelimit import FailOpenCounter, RPMRateLimiter
+from app.pipeline.semantic_cache import (
+    DeterministicFakeEmbedder,
+    SemanticCache,
+    SemanticEmbedder,
+    SentenceTransformerEmbedder,
+)
 
 
 def create_app(
@@ -43,6 +50,7 @@ def create_app(
     log_writer: RequestLogWriter | None = None,
     metrics: GatewayMetrics | None = None,
     exact_cache: ExactCache | None = None,
+    semantic_cache: SemanticCache | None = None,
 ) -> FastAPI:
     """Build and return the configured FastAPI application."""
     resolved_settings = settings or Settings()
@@ -121,6 +129,15 @@ def create_app(
         application.state.log_writer = writer
         writer.start()
 
+        sem_cache = application.state.semantic_cache
+        if sem_cache is not None and sem_cache.enabled:
+            if not sem_cache.embedder.is_loaded:
+                try:
+                    await asyncio.to_thread(sem_cache.embedder.load)
+                except Exception as exc:
+                    get_logger(__name__).error("semantic_embedder_load_failed", error=str(exc))
+            await sem_cache.ensure_index(r_client)
+
         try:
             yield
         finally:
@@ -159,6 +176,36 @@ def create_app(
         max_entry_bytes=resolved_settings.cache_max_entry_bytes,
         backoff=redis_backoff,
     )
+    if semantic_cache is not None:
+        resolved_semantic_cache = semantic_cache
+    else:
+        embedder: SemanticEmbedder
+        if resolved_settings.semantic_embedder_backend == "fake":
+            embedder = DeterministicFakeEmbedder(
+                dim=resolved_settings.semantic_embedding_dim,
+                max_input_tokens=resolved_settings.semantic_max_input_tokens,
+                max_concurrency=resolved_settings.semantic_embed_concurrency,
+            )
+        else:
+            embedder = SentenceTransformerEmbedder(
+                model_name=resolved_settings.semantic_model_name,
+                dim=resolved_settings.semantic_embedding_dim,
+                max_input_tokens=resolved_settings.semantic_max_input_tokens,
+                max_concurrency=resolved_settings.semantic_embed_concurrency,
+            )
+        resolved_semantic_cache = SemanticCache(
+            embedder=embedder,
+            threshold=resolved_settings.semantic_threshold,
+            ttl_seconds=resolved_settings.cache_ttl_seconds,
+            max_entries=resolved_settings.semantic_max_entries,
+            max_entry_bytes=resolved_settings.cache_max_entry_bytes,
+            index_name=resolved_settings.semantic_index_name,
+            key_prefix=resolved_settings.semantic_key_prefix,
+            redis_backoff=redis_backoff,
+            embed_backoff=RedisBackoff(backoff_seconds=resolved_settings.redis_fail_backoff_seconds),
+            enabled=resolved_settings.semantic_cache_enabled,
+        )
+    application.state.semantic_cache = resolved_semantic_cache
     if log_writer is not None:
         application.state.log_writer = log_writer
     if http_client is not None:

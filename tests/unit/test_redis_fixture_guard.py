@@ -23,30 +23,27 @@ def test_validate_test_redis_url_accepts_safe_local_and_ci_hosts() -> None:
         "redis://localhost:6379/notanint",
     ],
 )
-def test_flush_guard_fails_and_never_touches_redis(
-    monkeypatch: pytest.MonkeyPatch, unsafe_url: str
-) -> None:
+def test_flush_guard_fails_and_never_touches_redis(unsafe_url: str) -> None:
     def _must_not_connect(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("Redis client must never be constructed for an unsafe URL")
 
-    monkeypatch.setattr(conftest.SyncRedis, "from_url", _must_not_connect)
-
-    with pytest.raises(pytest.fail.Exception, match="Refusing to run FLUSHDB"):
-        conftest._flush_test_redis_sync(unsafe_url)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(conftest.SyncRedis, "from_url", _must_not_connect)
+        with pytest.raises(pytest.fail.Exception, match="Refusing to run FLUSHDB"):
+            conftest._flush_test_redis_sync(unsafe_url)
 
 
 async def test_open_flushed_test_redis_fails_on_unsafe_url_and_skips_with_reason_when_down(
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     def _must_not_connect(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("Async Redis client must never be constructed for an unsafe URL")
 
-    monkeypatch.setattr(conftest.Redis, "from_url", _must_not_connect)
-
-    with pytest.raises(pytest.fail.Exception, match="database number must not be 0"):
-        async for _ in conftest.open_flushed_test_redis("redis://localhost:6379/0"):
-            pass
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(conftest.Redis, "from_url", _must_not_connect)
+        with pytest.raises(pytest.fail.Exception, match="database number must not be 0"):
+            async for _ in conftest.open_flushed_test_redis("redis://localhost:6379/0"):
+                pass
 
     closed = False
 
@@ -61,14 +58,44 @@ async def test_open_flushed_test_redis_fails_on_unsafe_url_and_skips_with_reason
             nonlocal closed
             closed = True
 
-    monkeypatch.setattr(
-        conftest.Redis, "from_url", lambda *_a, **_kw: _UnreachableAsyncRedis()
-    )
-
-    with pytest.raises(pytest.skip.Exception, match="Redis is not reachable"):
-        async for _ in conftest.open_flushed_test_redis("redis://localhost:6379/15"):
-            pass
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(conftest.Redis, "from_url", lambda *_a, **_kw: _UnreachableAsyncRedis())
+        with pytest.raises(pytest.skip.Exception, match="Redis is not reachable"):
+            async for _ in conftest.open_flushed_test_redis("redis://localhost:6379/15"):
+                pass
 
     assert closed is True
     out = capsys.readouterr().out
     assert "Skipping test: Redis is not reachable at redis://localhost:6379/15" in out
+
+
+def test_validate_test_search_index_accepts_only_test_only_names() -> None:
+    conftest.validate_test_search_index("idx:gw_sem_test_abc123", "gw:cache:sem:test:abc123:")
+
+
+@pytest.mark.parametrize(
+    ("index_name", "key_prefix"),
+    [
+        ("idx:gw_sem_cache", "gw:cache:sem:test:abc:"),
+        ("idx:gw_sem_test_abc", "gw:cache:sem:"),
+        ("idx:other_index", "gw:cache:sem:test:abc:"),
+        ("idx:gw_sem_test_abc", "other:prefix:"),
+    ],
+)
+async def test_drop_test_search_index_refuses_prod_and_never_touches_redis(
+    index_name: str,
+    key_prefix: str,
+) -> None:
+    class _ForbiddenFTClient:
+        def ft(self, *_args: object) -> object:
+            raise AssertionError("Redis .ft() must never be called for non-test or prod names")
+
+        async def delete(self, *_args: object) -> int:
+            raise AssertionError("Redis .delete() must never be called for non-test or prod names")
+
+    with pytest.raises(pytest.fail.Exception, match=r"Refusing to run FT\.DROPINDEX DD"):
+        await conftest.drop_test_search_index(
+            _ForbiddenFTClient(),  # type: ignore[arg-type]
+            index_name,
+            key_prefix,
+        )

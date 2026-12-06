@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import Annotated, Any
 
 import httpx
+import structlog
 from fastapi import APIRouter, Depends, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -28,13 +29,20 @@ from app.metrics import GatewayMetrics, sanitize_model_label, sanitize_provider_
 from app.pipeline.cache import (
     ExactCache,
     build_exact_cache_hash,
+    build_params_hash,
     evaluate_request_eligibility,
     replay_cached_sse,
 )
 from app.pipeline.ratelimit import RPMRateLimiter
+from app.pipeline.semantic_cache import (
+    SemanticCache,
+    build_semantic_context_hash,
+    extract_last_user_message,
+)
 from app.pipeline.streaming import StreamOutcome, stream_upstream_sse
 from app.providers import ProviderError, build_provider
 
+logger = structlog.get_logger(__name__)
 router = APIRouter(tags=["chat"])
 
 
@@ -181,6 +189,7 @@ def _enqueue_request_log(
     cost_usd: Decimal,
     latency_ms: float,
     ttfb_ms: float | None = None,
+    similarity_score: float | None = None,
     error_type: str | None = None,
 ) -> None:
     if log_writer is None:
@@ -203,6 +212,7 @@ def _enqueue_request_log(
             cost_usd=cost_usd,
             latency_ms=round(latency_ms, 3),
             ttfb_ms=ttfb_ms,
+            similarity_score=similarity_score,
             error_type=error_type,
         )
     )
@@ -226,6 +236,7 @@ async def chat_completions(
         RPMRateLimiter()
     )
     exact_cache: ExactCache | None = getattr(request.app.state, "exact_cache", None)
+    semantic_cache: SemanticCache | None = getattr(request.app.state, "semantic_cache", None)
     log_writer: RequestLogWriter | None = getattr(request.app.state, "log_writer", None)
     metrics: GatewayMetrics | None = getattr(request.app.state, "metrics", None)
 
@@ -371,81 +382,126 @@ async def chat_completions(
         max_temperature=settings.cache_max_temperature,
     )
     cache_hash: str | None = None
+    sem_context_hash: str | None = None
+    sem_params_hash: str | None = None
+    last_user_text: str | None = None
+    sem_query_vector: bytes | None = None
     cache_status = "BYPASS"
 
-    if eligibility.eligible and exact_cache is not None:
-        cache_hash = build_exact_cache_hash(
-            cache_namespace=api_key.cache_namespace,
-            model_alias=payload.model,
-            messages=raw_messages,
-            raw_payload=raw_request_payload,
-        )
-        cached_response = await exact_cache.get(redis_client, cache_hash)
-        if cached_response is not None:
-            cache_status = "HIT-EXACT"
-            reconciled = await _refund_reserved(0)
-            gateway_headers = {
-                "X-GW-Provider": "cache",
-                "X-GW-Model": str(cached_response.get("model") or candidate.model),
-                "X-GW-Cache": cache_status,
-                **rl_result.headers(),
-            }
-            if reconciled is not None:
-                new_remaining, new_reset = reconciled
-                rl_result = rl_result.with_tpm_remaining(new_remaining, new_reset)
-                gateway_headers.update(rl_result.headers())
+    async def _build_cache_hit_response(
+        cached_response: dict[str, Any],
+        *,
+        hit_status: str,
+        similarity_score: float | None = None,
+    ) -> Response:
+        reconciled = await _refund_reserved(0)
+        effective_rl = rl_result
+        if reconciled is not None:
+            new_remaining, new_reset = reconciled
+            effective_rl = rl_result.with_tpm_remaining(new_remaining, new_reset)
 
-            hit_prompt, hit_completion, _ = _extract_completion_usage(
-                cached_response, raw_messages
+        hit_headers: dict[str, str] = {
+            "X-GW-Provider": "cache",
+            "X-GW-Model": str(cached_response.get("model") or candidate.model),
+            "X-GW-Cache": hit_status,
+            **effective_rl.headers(),
+        }
+        if similarity_score is not None:
+            logger.info(
+                "semantic_cache_hit",
+                similarity_score=similarity_score,
+                model=safe_model,
             )
-            total_s = time.perf_counter() - req_start
-            if metrics is not None:
-                metrics.record_request(
-                    status=200,
-                    cache=cache_status,
-                    provider=safe_provider,
-                    model=safe_model,
-                    duration_seconds=total_s,
-                    overhead_seconds=total_s,
-                )
-                if payload.stream:
-                    metrics.record_ttfb(total_s)
-                metrics.record_tokens(
-                    model=safe_model,
-                    prompt_tokens=hit_prompt,
-                    completion_tokens=hit_completion,
-                )
+            if settings.debug:
+                hit_headers["X-GW-Similarity"] = f"{similarity_score:.6f}"
 
-            _enqueue_request_log(
-                log_writer,
-                request=request,
-                api_key=api_key,
-                requested_model=payload.model,
-                resolved_provider=candidate.provider,
-                resolved_model=str(cached_response.get("model") or candidate.model),
-                route_reason=route_reason,
-                cache_status=cache_status,
-                status_code=200,
-                stream=payload.stream,
+        hit_prompt, hit_completion, _ = _extract_completion_usage(cached_response, raw_messages)
+        total_s = time.perf_counter() - req_start
+        if metrics is not None:
+            metrics.record_request(
+                status=200,
+                cache=hit_status,
+                provider=safe_provider,
+                model=safe_model,
+                duration_seconds=total_s,
+                overhead_seconds=total_s,
+            )
+            if payload.stream:
+                metrics.record_ttfb(total_s)
+            metrics.record_tokens(
+                model=safe_model,
                 prompt_tokens=hit_prompt,
                 completion_tokens=hit_completion,
-                tokens_estimated=False,
-                cost_usd=Decimal("0"),
-                latency_ms=total_s * 1000.0,
-                ttfb_ms=round(total_s * 1000.0, 3) if payload.stream else None,
             )
 
-            if payload.stream:
-                return StreamingResponse(
-                    replay_cached_sse(
-                        cached_response,
-                        include_usage=client_requested_usage,
-                        chunk_delay_ms=settings.cache_stream_chunk_delay_ms,
-                    ),
-                    media_type="text/event-stream",
-                    headers={"Cache-Control": "no-cache", **gateway_headers},
+        _enqueue_request_log(
+            log_writer,
+            request=request,
+            api_key=api_key,
+            requested_model=payload.model,
+            resolved_provider=candidate.provider,
+            resolved_model=str(cached_response.get("model") or candidate.model),
+            route_reason=route_reason,
+            cache_status=hit_status,
+            similarity_score=similarity_score,
+            status_code=200,
+            stream=payload.stream,
+            prompt_tokens=hit_prompt,
+            completion_tokens=hit_completion,
+            tokens_estimated=False,
+            cost_usd=Decimal("0"),
+            latency_ms=total_s * 1000.0,
+            ttfb_ms=round(total_s * 1000.0, 3) if payload.stream else None,
+        )
+
+        if payload.stream:
+            return StreamingResponse(
+                replay_cached_sse(
+                    cached_response,
+                    include_usage=client_requested_usage,
+                    chunk_delay_ms=settings.cache_stream_chunk_delay_ms,
+                ),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", **hit_headers},
+            )
+        return JSONResponse(status_code=200, content=cached_response, headers=hit_headers)
+
+    if eligibility.eligible:
+        if exact_cache is not None:
+            cache_hash = build_exact_cache_hash(
+                cache_namespace=api_key.cache_namespace,
+                model_alias=payload.model,
+                messages=raw_messages,
+                raw_payload=raw_request_payload,
+            )
+            cached_response = await exact_cache.get(redis_client, cache_hash)
+            if cached_response is not None:
+                return await _build_cache_hit_response(cached_response, hit_status="HIT-EXACT")
+
+        if semantic_cache is not None and semantic_cache.enabled:
+            last_user = extract_last_user_message(raw_messages)
+            if last_user is not None:
+                last_user_idx, last_user_text = last_user
+                sem_context_hash = build_semantic_context_hash(
+                    raw_messages, last_user_idx=last_user_idx
                 )
-            return JSONResponse(status_code=200, content=cached_response, headers=gateway_headers)
+                sem_params_hash = build_params_hash(raw_request_payload)
+                sem_res = await semantic_cache.lookup(
+                    redis_client,
+                    namespace=api_key.cache_namespace,
+                    model_alias=payload.model,
+                    context_hash=sem_context_hash,
+                    params_hash=sem_params_hash,
+                    last_user_text=last_user_text,
+                )
+                sem_query_vector = sem_res.query_vector
+                if sem_res.hit is not None and sem_res.similarity is not None:
+                    sim_rounded = round(sem_res.similarity, 6)
+                    return await _build_cache_hit_response(
+                        sem_res.hit,
+                        hit_status="HIT-SEMANTIC",
+                        similarity_score=sim_rounded,
+                    )
 
         cache_status = "MISS"
 
@@ -546,13 +602,26 @@ async def chat_completions(
         async def _on_stream_complete(outcome: StreamOutcome) -> None:
             usage = outcome.usage
             await _refund_reserved(usage.total_tokens)
-            if (
-                eligibility.eligible
-                and exact_cache is not None
-                and cache_hash is not None
-                and outcome.completion_response is not None
-            ):
-                await exact_cache.set(redis_client, cache_hash, outcome.completion_response)
+            if eligibility.eligible and outcome.completion_response is not None:
+                if exact_cache is not None and cache_hash is not None:
+                    await exact_cache.set(redis_client, cache_hash, outcome.completion_response)
+                if (
+                    semantic_cache is not None
+                    and semantic_cache.enabled
+                    and sem_context_hash is not None
+                    and sem_params_hash is not None
+                    and last_user_text is not None
+                ):
+                    await semantic_cache.store(
+                        redis_client,
+                        namespace=api_key.cache_namespace,
+                        model_alias=payload.model,
+                        context_hash=sem_context_hash,
+                        params_hash=sem_params_hash,
+                        last_user_text=last_user_text,
+                        response=outcome.completion_response,
+                        query_vector=sem_query_vector,
+                    )
 
             cost_usd = pricing_config.compute_cost_usd(
                 candidate.model, usage.prompt_tokens, usage.completion_tokens
@@ -660,8 +729,26 @@ async def chat_completions(
         raise mapped from exc
 
     upstream_elapsed = time.perf_counter() - upstream_start
-    if eligibility.eligible and exact_cache is not None and cache_hash is not None:
-        await exact_cache.set(redis_client, cache_hash, result)
+    if eligibility.eligible:
+        if exact_cache is not None and cache_hash is not None:
+            await exact_cache.set(redis_client, cache_hash, result)
+        if (
+            semantic_cache is not None
+            and semantic_cache.enabled
+            and sem_context_hash is not None
+            and sem_params_hash is not None
+            and last_user_text is not None
+        ):
+            await semantic_cache.store(
+                redis_client,
+                namespace=api_key.cache_namespace,
+                model_alias=payload.model,
+                context_hash=sem_context_hash,
+                params_hash=sem_params_hash,
+                last_user_text=last_user_text,
+                response=result,
+                query_vector=sem_query_vector,
+            )
 
     prompt_tokens, completion_tokens, tokens_estimated = _extract_completion_usage(
         result, raw_messages

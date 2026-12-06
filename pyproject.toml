@@ -16,3 +16,6 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 filterwarnings = ["ignore::DeprecationWarning"]
+markers = [
+    "slow: tests that load/run real ML embedding models (run with RUN_SLOW=1)",
+]

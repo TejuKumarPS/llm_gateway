@@ -2,7 +2,7 @@
 
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -48,7 +48,8 @@ class Settings(BaseSettings):
     provider_groq_api_key: str | None = Field(default=None, repr=False)
     provider_groq_base_url: str = "https://api.groq.com/openai/v1"
 
-    # Logging & request limits
+    # Logging, debug & request limits
+    debug: bool = False
     log_prompts: bool = False
     log_level: str = "INFO"
     log_queue_maxsize: int = Field(default=10_000, ge=1)
@@ -57,6 +58,15 @@ class Settings(BaseSettings):
     default_max_tokens: int = Field(default=1024, ge=1)
 
     # Caching
+    semantic_cache_enabled: bool = True
+    semantic_embedder_backend: Literal["sentence_transformers", "fake"] = "sentence_transformers"
+    semantic_model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
+    semantic_embedding_dim: int = Field(default=384, ge=1)
+    semantic_max_input_tokens: int = Field(default=256, ge=1)
+    semantic_max_entries: int = Field(default=10_000, ge=1)
+    semantic_embed_concurrency: int = Field(default=4, ge=1)
+    semantic_index_name: str = "idx:gw_sem_cache"
+    semantic_key_prefix: str = "gw:cache:sem:"
     semantic_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
     cache_ttl_seconds: int = Field(default=86400, ge=1)
     cache_max_temperature: float = Field(default=0.3, ge=0.0, le=2.0)

@@ -131,6 +131,17 @@ def extract_sampling_params(raw_payload: dict[str, Any]) -> dict[str, Any]:
     return dict(sorted(params.items()))
 
 
+def build_params_hash(raw_payload: dict[str, Any]) -> str:
+    """Return SHA-256 hex digest of canonical output-affecting request parameters."""
+    encoded = json.dumps(
+        extract_sampling_params(raw_payload),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def build_exact_cache_hash(
     *,
     cache_namespace: str,
