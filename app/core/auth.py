@@ -50,6 +50,7 @@ class AuthenticatedKey:
     daily_budget_usd: float | None
     cache_namespace: str
     is_active: bool
+    semantic_cache_enabled: bool | None = None
 
     @classmethod
     def from_orm(cls, row: APIKey) -> "AuthenticatedKey":
@@ -65,6 +66,7 @@ class AuthenticatedKey:
             ),
             cache_namespace=row.cache_namespace or str(row.id),
             is_active=row.is_active,
+            semantic_cache_enabled=row.semantic_cache_enabled,
         )
 
     def to_cache_json(self) -> str:
@@ -79,6 +81,7 @@ class AuthenticatedKey:
                 "daily_budget_usd": self.daily_budget_usd,
                 "cache_namespace": self.cache_namespace,
                 "is_active": self.is_active,
+                "semantic_cache_enabled": self.semantic_cache_enabled,
             }
         )
 
@@ -86,6 +89,7 @@ class AuthenticatedKey:
     def from_cache_json(cls, raw: str | bytes) -> "AuthenticatedKey":
         """Deserialize from cached JSON in Redis."""
         data: dict[str, Any] = json.loads(raw)
+        raw_sem = data.get("semantic_cache_enabled")
         return cls(
             id=uuid.UUID(data["id"]),
             name=str(data["name"]),
@@ -99,6 +103,7 @@ class AuthenticatedKey:
             ),
             cache_namespace=str(data["cache_namespace"]),
             is_active=bool(data["is_active"]),
+            semantic_cache_enabled=bool(raw_sem) if raw_sem is not None else None,
         )
 
 

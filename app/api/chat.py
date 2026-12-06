@@ -387,6 +387,14 @@ async def chat_completions(
     last_user_text: str | None = None
     sem_query_vector: bytes | None = None
     cache_status = "BYPASS"
+    key_semantic_enabled = (
+        api_key.semantic_cache_enabled
+        if api_key.semantic_cache_enabled is not None
+        else settings.semantic_cache_default_enabled
+    )
+    use_semantic_cache = (
+        semantic_cache is not None and semantic_cache.enabled and key_semantic_enabled
+    )
 
     async def _build_cache_hit_response(
         cached_response: dict[str, Any],
@@ -478,7 +486,7 @@ async def chat_completions(
             if cached_response is not None:
                 return await _build_cache_hit_response(cached_response, hit_status="HIT-EXACT")
 
-        if semantic_cache is not None and semantic_cache.enabled:
+        if use_semantic_cache and semantic_cache is not None:
             last_user = extract_last_user_message(raw_messages)
             if last_user is not None:
                 last_user_idx, last_user_text = last_user
@@ -495,6 +503,8 @@ async def chat_completions(
                     last_user_text=last_user_text,
                 )
                 sem_query_vector = sem_res.query_vector
+                if sem_res.guard_rejected_reason is not None and metrics is not None:
+                    metrics.record_semantic_guard_rejected(reason=sem_res.guard_rejected_reason)
                 if sem_res.hit is not None and sem_res.similarity is not None:
                     sim_rounded = round(sem_res.similarity, 6)
                     return await _build_cache_hit_response(
@@ -606,8 +616,8 @@ async def chat_completions(
                 if exact_cache is not None and cache_hash is not None:
                     await exact_cache.set(redis_client, cache_hash, outcome.completion_response)
                 if (
-                    semantic_cache is not None
-                    and semantic_cache.enabled
+                    use_semantic_cache
+                    and semantic_cache is not None
                     and sem_context_hash is not None
                     and sem_params_hash is not None
                     and last_user_text is not None
@@ -733,8 +743,8 @@ async def chat_completions(
         if exact_cache is not None and cache_hash is not None:
             await exact_cache.set(redis_client, cache_hash, result)
         if (
-            semantic_cache is not None
-            and semantic_cache.enabled
+            use_semantic_cache
+            and semantic_cache is not None
             and sem_context_hash is not None
             and sem_params_hash is not None
             and last_user_text is not None

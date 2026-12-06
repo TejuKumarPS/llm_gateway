@@ -149,6 +149,7 @@ class _InMemoryVectorSearchRedis(_InMemoryExactCacheRedis):
                         response_json=best_doc["response_json"],
                         model_alias=best_doc["model_alias"],
                         created_at=best_doc["created_at"],
+                        guard_features_json=best_doc.get("guard_features_json", ""),
                     )
                 ]
             )
@@ -169,6 +170,7 @@ class _InMemoryVectorSearchRedis(_InMemoryExactCacheRedis):
                 "embedding": args[8],
                 "response_json": str(args[9]),
                 "created_at": str(args[10]),
+                "guard_features_json": str(args[11]) if len(args) > 11 else "",
             }
             z = self.zsets.setdefault(lru_key, {})
             z[key] = self.now_ms
@@ -202,7 +204,9 @@ def _unit_vec(angle_rad: float, dim: int = DEFAULT_SEMANTIC_DIM) -> list[float]:
     return vec
 
 
-def _key(uid: str, namespace: str) -> AuthenticatedKey:
+def _key(
+    uid: str, namespace: str, *, semantic_cache_enabled: bool | None = True
+) -> AuthenticatedKey:
     return AuthenticatedKey(
         id=uuid.UUID(uid),
         name=f"key-{namespace}",
@@ -212,6 +216,7 @@ def _key(uid: str, namespace: str) -> AuthenticatedKey:
         daily_budget_usd=None,
         cache_namespace=namespace,
         is_active=True,
+        semantic_cache_enabled=semantic_cache_enabled,
     )
 
 

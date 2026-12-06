@@ -7,6 +7,7 @@ import structlog
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
 from app.core.config import ModelsConfig
+from app.pipeline.semantic_guard import GUARD_REJECTION_REASONS
 
 logger = structlog.get_logger(__name__)
 
@@ -174,6 +175,12 @@ class GatewayMetrics:
             "Total requests admitted via rate-limiter fail-open while Redis was unavailable.",
             registry=self.registry,
         )
+        self.semantic_guard_rejected_total = Counter(
+            "gw_semantic_guard_rejected_total",
+            "Total semantic cache matches rejected by the semantic guard.",
+            labelnames=("reason",),
+            registry=self.registry,
+        )
 
     def record_request(
         self,
@@ -249,3 +256,9 @@ class GatewayMetrics:
         if amount > 0:
             with _safe_record("gw_rate_limit_fail_open_total"):
                 self.rate_limit_fail_open_total.inc(amount)
+
+    def record_semantic_guard_rejected(self, *, reason: str) -> None:
+        """Increment Prometheus semantic guard rejection counter by bounded reason."""
+        bounded_reason = reason if reason in GUARD_REJECTION_REASONS else "unknown"
+        with _safe_record("gw_semantic_guard_rejected_total"):
+            self.semantic_guard_rejected_total.labels(reason=bounded_reason).inc()

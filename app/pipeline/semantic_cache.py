@@ -22,6 +22,11 @@ from redis.exceptions import RedisError, ResponseError
 
 from app.core.redis_backoff import RedisBackoff
 from app.pipeline.cache import is_response_cacheable, normalize_messages
+from app.pipeline.semantic_guard import (
+    RiskFeatures,
+    check_risk_features,
+    extract_risk_features,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -34,8 +39,8 @@ DEFAULT_SEMANTIC_DIM = 384
 # KEYS[2]: gw:sem_lru:{index_name}
 # ARGV[1]: ttl_seconds
 # ARGV[2]: max_entries
-# ARGV[3..9]: namespace, context_hash, model_alias, params_hash,
-#             embedding, response_json, created_at
+# ARGV[3..10]: namespace, context_hash, model_alias, params_hash,
+#              embedding, response_json, created_at, guard_features_json
 SEMANTIC_STORE_LUA = """
 local ttl = tonumber(ARGV[1])
 local max_entries = tonumber(ARGV[2])
@@ -50,7 +55,8 @@ redis.call(
     "params_hash", ARGV[6],
     "embedding", ARGV[7],
     "response_json", ARGV[8],
-    "created_at", ARGV[9]
+    "created_at", ARGV[9],
+    "guard_features_json", ARGV[10]
 )
 redis.call("EXPIRE", KEYS[1], ttl)
 redis.call("ZADD", KEYS[2], now_ms, KEYS[1])
@@ -297,6 +303,7 @@ class SemanticLookupResult:
     hit: dict[str, Any] | None = None
     similarity: float | None = None
     query_vector: bytes | None = None
+    guard_rejected_reason: str | None = None
 
 
 class SemanticCache:
@@ -494,7 +501,13 @@ class SemanticCache:
         query = (
             Query(filter_expr)
             .sort_by("score")
-            .return_fields("response_json", "model_alias", "created_at", "score")
+            .return_fields(
+                "response_json",
+                "model_alias",
+                "created_at",
+                "guard_features_json",
+                "score",
+            )
             .paging(0, 1)
             .dialect(2)
         )
@@ -552,6 +565,29 @@ class SemanticCache:
             return SemanticLookupResult(query_vector=vec_bytes)
         if not isinstance(parsed, dict):
             return SemanticLookupResult(query_vector=vec_bytes)
+
+        raw_features = getattr(doc, "guard_features_json", None)
+        if isinstance(raw_features, (str, bytes)) and raw_features:
+            try:
+                parsed_features = json.loads(raw_features)
+                if isinstance(parsed_features, dict):
+                    cached_features = RiskFeatures.from_dict(parsed_features)
+                    query_features = extract_risk_features(last_user_text)
+                    decision = check_risk_features(cached_features, query_features)
+                    if not decision.allowed:
+                        logger.info(
+                            "guard_rejected",
+                            reason=decision.reason,
+                            similarity_score=round(similarity, 6),
+                        )
+                        return SemanticLookupResult(
+                            hit=None,
+                            similarity=similarity,
+                            query_vector=vec_bytes,
+                            guard_rejected_reason=decision.reason,
+                        )
+            except ValueError:
+                pass
 
         doc_id = getattr(doc, "id", None)
         if isinstance(doc_id, str) and doc_id:
@@ -611,6 +647,11 @@ class SemanticCache:
             params_hash=params_hash,
             last_user_text=last_user_text,
         )
+        guard_features_json = json.dumps(
+            extract_risk_features(last_user_text).to_dict(),
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
         try:
             await self._run_lua(
                 redis_client,
@@ -627,6 +668,7 @@ class SemanticCache:
                     vec_bytes,
                     serialized,
                     str(int(time.time())),
+                    guard_features_json,
                 ],
             )
             self.redis_backoff.record_success()

@@ -34,6 +34,7 @@ class CreateKeyRequest(BaseModel):
     tpm_limit: int = Field(default=100_000, ge=0)
     daily_budget_usd: float | None = Field(default=None, gt=0)
     cache_namespace: str | None = Field(default=None, min_length=1, max_length=128)
+    semantic_cache_enabled: bool | None = None
 
 
 class UpdateKeyRequest(BaseModel):
@@ -45,6 +46,7 @@ class UpdateKeyRequest(BaseModel):
     daily_budget_usd: float | None = Field(default=None, gt=0)
     cache_namespace: str | None = Field(default=None, min_length=1, max_length=128)
     is_active: bool | None = None
+    semantic_cache_enabled: bool | None = None
 
 
 class APIKeyResponse(BaseModel):
@@ -58,6 +60,7 @@ class APIKeyResponse(BaseModel):
     daily_budget_usd: float | None
     cache_namespace: str | None
     is_active: bool
+    semantic_cache_enabled: bool | None
     created_at: datetime
     last_used_at: datetime | None
 
@@ -75,6 +78,7 @@ class APIKeyResponse(BaseModel):
             ),
             cache_namespace=row.cache_namespace,
             is_active=row.is_active,
+            semantic_cache_enabled=row.semantic_cache_enabled,
             created_at=row.created_at,
             last_used_at=row.last_used_at,
         )
@@ -115,6 +119,7 @@ async def create_key(
         tpm_limit=payload.tpm_limit,
         daily_budget_usd=payload.daily_budget_usd,
         cache_namespace=payload.cache_namespace,
+        semantic_cache_enabled=payload.semantic_cache_enabled,
         is_active=True,
     )
     session.add(row)

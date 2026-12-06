@@ -59,6 +59,7 @@ class Settings(BaseSettings):
 
     # Caching
     semantic_cache_enabled: bool = True
+    semantic_cache_default_enabled: bool = False
     semantic_embedder_backend: Literal["sentence_transformers", "fake"] = "sentence_transformers"
     semantic_model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
     semantic_embedding_dim: int = Field(default=384, ge=1)

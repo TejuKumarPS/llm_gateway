@@ -34,7 +34,9 @@ def _unit_vec(angle_rad: float, dim: int = DEFAULT_SEMANTIC_DIM) -> list[float]:
     return vec
 
 
-def _key(uid: str, namespace: str) -> AuthenticatedKey:
+def _key(
+    uid: str, namespace: str, *, semantic_cache_enabled: bool | None = True
+) -> AuthenticatedKey:
     return AuthenticatedKey(
         id=uuid.UUID(uid),
         name=f"sem-integ-{namespace}",
@@ -44,6 +46,7 @@ def _key(uid: str, namespace: str) -> AuthenticatedKey:
         daily_budget_usd=None,
         cache_namespace=namespace,
         is_active=True,
+        semantic_cache_enabled=semantic_cache_enabled,
     )
 
 

@@ -71,22 +71,27 @@ async def test_postgres_alembic_and_auth_lifecycle(
             )
             assert create_resp.status_code == 201
             body = create_resp.json()
+            assert body["semantic_cache_enabled"] is None
             created_id = body["id"]
             raw_key = body["key"]
             key_hash_val = hash_api_key(raw_key)
 
-            # Verify DB has hashed key only
+            # Verify DB has hashed key only and nullable semantic_cache_enabled defaults to NULL
             engine, _ = create_db_engine_and_sessionmaker(db_url)
             try:
                 async with engine.connect() as conn:
                     row = (
                         await conn.execute(
-                            text("SELECT key_hash, key_prefix FROM api_keys WHERE id = :id"),
+                            text(
+                                "SELECT key_hash, key_prefix, semantic_cache_enabled "
+                                "FROM api_keys WHERE id = :id"
+                            ),
                             {"id": uuid.UUID(created_id)},
                         )
                     ).one()
                     assert row.key_hash == key_hash_val
                     assert row.key_prefix == raw_key[:16]
+                    assert row.semantic_cache_enabled is None
             finally:
                 await engine.dispose()
 
@@ -125,3 +130,39 @@ async def test_postgres_alembic_and_auth_lifecycle(
             finally:
                 await engine.dispose()
         await http_client.aclose()
+
+    # Verify migration 0003 leaves pre-existing rows with semantic_cache_enabled = NULL (disabled)
+    legacy_id = uuid.uuid4()
+    engine, _ = create_db_engine_and_sessionmaker(db_url)
+    try:
+        await asyncio.to_thread(command.downgrade, alembic_cfg, "0002_create_request_logs")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO api_keys (id, name, key_hash, key_prefix, rpm_limit, "
+                    "tpm_limit, is_active) VALUES (:id, :name, :hash, :prefix, 60, 100000, true)"
+                ),
+                {
+                    "id": legacy_id,
+                    "name": "pre-0003-legacy",
+                    "hash": hash_api_key("gw_live_legacy_" + legacy_id.hex),
+                    "prefix": "gw_live_legacy_0",
+                },
+            )
+        await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
+        async with engine.connect() as conn:
+            migrated = (
+                await conn.execute(
+                    text("SELECT semantic_cache_enabled FROM api_keys WHERE id = :id"),
+                    {"id": legacy_id},
+                )
+            ).one()
+            assert migrated.semantic_cache_enabled is None
+    finally:
+        await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM api_keys WHERE id = :id"),
+                {"id": legacy_id},
+            )
+        await engine.dispose()

@@ -28,6 +28,9 @@ class APIKey(Base):
     tpm_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=100_000)
     daily_budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
     cache_namespace: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    semantic_cache_enabled: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=None
+    )
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
