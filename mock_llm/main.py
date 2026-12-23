@@ -171,10 +171,37 @@ async def _stream_completion(
     yield "data: [DONE]\n\n"
 
 
+def _parse_error_sequence(raw: str | None, default_status: int) -> list[int | None]:
+    """Parse comma-separated `MOCK_ERROR_SEQUENCE` tokens into HTTP error codes or None (ok)."""
+    if not raw or not raw.strip():
+        return []
+    steps: list[int | None] = []
+    for token in raw.split(","):
+        cleaned = token.strip().lower()
+        if not cleaned:
+            continue
+        if cleaned in {"ok", "200"}:
+            steps.append(None)
+        elif cleaned == "fail":
+            steps.append(default_status)
+        else:
+            code = int(cleaned)
+            if 400 <= code <= 599:
+                steps.append(code)
+            else:
+                raise ValueError(f"Unsupported MOCK_ERROR_SEQUENCE status: {token!r}")
+    return steps
+
+
 def create_app(settings: MockSettings | None = None) -> FastAPI:
     """Create the mock LLM FastAPI application."""
     app = FastAPI(title="Mock LLM Server", version="0.1.0")
-    app.state.settings = settings or MockSettings()
+    cfg_resolved = settings or MockSettings()
+    app.state.settings = cfg_resolved
+    app.state.error_sequence = _parse_error_sequence(
+        cfg_resolved.error_sequence, cfg_resolved.error_status_code
+    )
+    app.state.error_sequence_idx = 0
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -189,9 +216,18 @@ def create_app(settings: MockSettings | None = None) -> FastAPI:
         if cfg.latency_ms > 0:
             await asyncio.sleep(cfg.latency_ms / 1000.0)
 
-        if cfg.error_rate > 0 and (cfg.error_rate >= 1.0 or random.random() < cfg.error_rate):
+        seq: list[int | None] = request.app.state.error_sequence
+        injected_status: int | None = None
+        if seq:
+            idx = request.app.state.error_sequence_idx
+            request.app.state.error_sequence_idx = idx + 1
+            injected_status = seq[idx % len(seq)]
+        elif cfg.error_rate > 0 and (cfg.error_rate >= 1.0 or random.random() < cfg.error_rate):
+            injected_status = cfg.error_status_code
+
+        if injected_status is not None:
             return JSONResponse(
-                status_code=cfg.error_status_code,
+                status_code=injected_status,
                 content={
                     "error": {
                         "message": "Injected mock upstream error",

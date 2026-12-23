@@ -12,5 +12,6 @@ class MockSettings(BaseSettings):
     latency_ms: float = Field(default=0.0, ge=0.0)
     token_delay_ms: float = Field(default=0.0, ge=0.0)
     error_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    error_sequence: str | None = None
     error_status_code: int = Field(default=500, ge=400, le=599)
     output_tokens: int = Field(default=32, ge=1)
