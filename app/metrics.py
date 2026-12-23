@@ -50,6 +50,8 @@ _KNOWN_CACHE_STATUSES = frozenset({"HIT-EXACT", "HIT-SEMANTIC", "MISS", "BYPASS"
 _KNOWN_RATE_LIMIT_REASONS = frozenset({"rpm", "tpm", "both", "budget"})
 _KNOWN_RETRY_REASONS = frozenset({"connect_error", "timeout", "429", "5xx", "unknown"})
 _KNOWN_TIMEOUT_TYPES = frozenset({"connect", "ttft", "idle", "total"})
+_KNOWN_DB_COMPONENTS = frozenset({"auth", "admin", "readyz"})
+_KNOWN_DB_ERROR_REASONS = frozenset({"timeout", "connect_error", "unavailable"})
 _KNOWN_UPSTREAM_ERROR_TYPES = frozenset(
     {
         "upstream_error",
@@ -201,6 +203,18 @@ class GatewayMetrics:
             labelnames=("provider",),
             registry=self.registry,
         )
+        self.db_errors_total = Counter(
+            "gw_db_errors_total",
+            "Total Postgres connectivity or timeout errors by component and bounded reason.",
+            labelnames=("component", "reason"),
+            registry=self.registry,
+        )
+        self.db_backoff_skipped_total = Counter(
+            "gw_db_backoff_skipped_total",
+            "Total uncached database lookups short-circuited during active DB failure backoff.",
+            labelnames=("component",),
+            registry=self.registry,
+        )
 
     def record_request(
         self,
@@ -300,3 +314,18 @@ class GatewayMetrics:
         """Increment Prometheus retry budget exhausted counter for a sanitized provider."""
         with _safe_record("gw_retry_budget_exhausted_total"):
             self.retry_budget_exhausted_total.labels(provider=provider).inc()
+
+    def record_db_error(self, *, component: str, reason: str) -> None:
+        """Increment Postgres error counter with bounded component and reason labels."""
+        bounded_component = component if component in _KNOWN_DB_COMPONENTS else "unknown"
+        bounded_reason = reason if reason in _KNOWN_DB_ERROR_REASONS else "unavailable"
+        with _safe_record("gw_db_errors_total"):
+            self.db_errors_total.labels(
+                component=bounded_component, reason=bounded_reason
+            ).inc()
+
+    def record_db_backoff_skipped(self, *, component: str) -> None:
+        """Increment counter for DB lookups skipped during active DB failure backoff."""
+        bounded_component = component if component in _KNOWN_DB_COMPONENTS else "unknown"
+        with _safe_record("gw_db_backoff_skipped_total"):
+            self.db_backoff_skipped_total.labels(component=bounded_component).inc()

@@ -27,7 +27,7 @@ from app.core.config import (
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging, get_logger
 from app.core.middleware import RequestIDMiddleware
-from app.core.redis_backoff import RedisBackoff
+from app.core.redis_backoff import DatabaseBackoff, RedisBackoff
 from app.core.tokens import count_text_tokens
 from app.db.log_writer import DroppedLogsCounter, RequestLogWriter, _MonotonicCounter
 from app.db.session import create_db_engine_and_sessionmaker
@@ -58,6 +58,7 @@ def create_app(
     retry_clock: Callable[[], float] | None = None,
     retry_sleep: Callable[[float], Awaitable[None]] | None = None,
     retry_rng: Callable[[], float] | None = None,
+    db_backoff: DatabaseBackoff | None = None,
 ) -> FastAPI:
     """Build and return the configured FastAPI application."""
     resolved_settings = settings or Settings()
@@ -176,11 +177,15 @@ def create_app(
     )
     resolved_metrics = metrics or GatewayMetrics()
     redis_backoff = RedisBackoff(backoff_seconds=resolved_settings.redis_fail_backoff_seconds)
+    resolved_db_backoff = db_backoff or DatabaseBackoff(
+        backoff_seconds=resolved_settings.db_fail_backoff_seconds
+    )
     application.state.settings = resolved_settings
     application.state.models_config = resolved_models
     application.state.pricing_config = resolved_pricing
     application.state.metrics = resolved_metrics
     application.state.redis_backoff = redis_backoff
+    application.state.db_backoff = resolved_db_backoff
     application.state.rate_limiter = RPMRateLimiter(
         fail_open_counter=FailOpenCounter(on_inc=resolved_metrics.inc_rate_limit_fail_open),
         backoff=redis_backoff,

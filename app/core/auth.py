@@ -1,8 +1,10 @@
 """API key generation, hashing, bearer authentication, and Redis auth caching."""
 
+import asyncio
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import uuid
 from dataclasses import dataclass
@@ -17,9 +19,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
-from app.core.errors import AuthenticationError, PermissionDeniedError
-from app.core.redis_backoff import RedisBackoff
+from app.core.errors import (
+    AuthenticationError,
+    GatewayError,
+    PermissionDeniedError,
+    ServiceUnavailableError,
+)
+from app.core.redis_backoff import DatabaseBackoff, RedisBackoff
 from app.db.models import APIKey
+from app.db.session import is_db_transient_error, raise_db_unavailable
 
 logger = structlog.get_logger(__name__)
 
@@ -166,17 +174,83 @@ async def require_api_key(request: Request) -> AuthenticatedKey:
             logger.warning("auth_cache_read_failed", error=str(exc))
 
     if auth_key is None:
-        session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
-        async with session_factory() as session:
-            result = await session.execute(select(APIKey).where(APIKey.key_hash == key_hash))
-            row = result.scalar_one_or_none()
-            if row is None:
-                raise AuthenticationError("Invalid API key", code="invalid_api_key")
+        settings: Settings | None = getattr(request.app.state, "settings", None)
+        metrics = getattr(request.app.state, "metrics", None)
+        db_backoff: DatabaseBackoff | None = getattr(request.app.state, "db_backoff", None)
+        connect_timeout = float(getattr(settings, "db_connect_timeout_seconds", 5.0))
+        backoff_retry_after = max(
+            1,
+            math.ceil(
+                db_backoff.backoff_seconds
+                if db_backoff is not None and db_backoff.backoff_seconds > 0
+                else connect_timeout
+            ),
+        )
 
-            auth_key = AuthenticatedKey.from_orm(row)
-            if row.is_active:
-                row.last_used_at = datetime.now(UTC)
-                await session.commit()
+        if db_backoff is not None and db_backoff.should_skip():
+            skip_retry_after = max(
+                1, math.ceil(db_backoff.remaining_seconds() or backoff_retry_after)
+            )
+            if metrics is not None:
+                metrics.record_db_backoff_skipped(component="auth")
+            logger.warning(
+                "postgres_auth_skipped_backoff",
+                component="auth",
+                retry_after_seconds=skip_retry_after,
+            )
+            raise ServiceUnavailableError(
+                "Database temporarily unavailable",
+                code="service_unavailable",
+                headers={"Retry-After": str(skip_retry_after)},
+            )
+
+        session_factory: async_sessionmaker[AsyncSession] | None = getattr(
+            request.app.state, "session_factory", None
+        )
+        if session_factory is None:
+            if db_backoff is not None:
+                db_backoff.record_failure()
+            raise_db_unavailable(
+                None,
+                component="auth",
+                metrics=metrics,
+                retry_after_seconds=backoff_retry_after,
+            )
+
+        async def _lookup_in_db() -> AuthenticatedKey:
+            async with session_factory() as session:
+                result = await session.execute(select(APIKey).where(APIKey.key_hash == key_hash))
+                row = result.scalar_one_or_none()
+                if row is None:
+                    raise AuthenticationError("Invalid API key", code="invalid_api_key")
+
+                resolved = AuthenticatedKey.from_orm(row)
+                if row.is_active:
+                    row.last_used_at = datetime.now(UTC)
+                    await session.commit()
+                return resolved
+
+        try:
+            auth_key = await asyncio.wait_for(_lookup_in_db(), timeout=max(0.001, connect_timeout))
+            if db_backoff is not None:
+                db_backoff.record_success()
+        except AuthenticationError:
+            if db_backoff is not None:
+                db_backoff.record_success()
+            raise
+        except GatewayError:
+            raise
+        except Exception as exc:
+            if is_db_transient_error(exc):
+                if db_backoff is not None:
+                    db_backoff.record_failure()
+                raise_db_unavailable(
+                    exc,
+                    component="auth",
+                    metrics=metrics,
+                    retry_after_seconds=backoff_retry_after,
+                )
+            raise
 
         if redis_client is not None and not (
             redis_backoff is not None and redis_backoff.should_skip()

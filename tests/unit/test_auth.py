@@ -411,3 +411,399 @@ async def test_client_auth_falls_back_to_postgres_when_redis_is_down(
         assert "Authorization" not in logs_text
     finally:
         await http_client.aclose()
+
+
+class _SwitchableSessionFactory:
+    """Session factory switching between working in-memory FakeAsyncSession, failure, and hang."""
+
+    def __init__(self, inner: FakeSessionFactory) -> None:
+        self.inner = inner
+        self.mode: str = "ok"  # "ok" | "fail_enter" | "fail_exec" | "hang_enter" | "hang_exec"
+        self.exc_factory: Any = None
+        self.calls = 0
+
+    def __call__(self) -> Any:
+        self.calls += 1
+        outer = self
+
+        def _make_exc(default_msg: str) -> BaseException:
+            if outer.exc_factory is not None:
+                return outer.exc_factory()
+            return ConnectionRefusedError(default_msg)
+
+        class _SessionCM:
+            def __init__(self) -> None:
+                self._inner_cm = outer.inner() if outer.mode == "ok" else None
+                self._inner_session: Any = None
+
+            async def __aenter__(self) -> Any:
+                if outer.mode == "fail_enter":
+                    raise _make_exc("postgres connection refused")
+                if outer.mode == "hang_enter":
+                    import asyncio
+
+                    await asyncio.Future()
+                if outer.mode in {"fail_exec", "hang_exec"}:
+                    return self
+                assert self._inner_cm is not None
+                self._inner_session = await self._inner_cm.__aenter__()
+                return self._inner_session
+
+            async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                if self._inner_cm is not None:
+                    await self._inner_cm.__aexit__(exc_type, exc, tb)
+
+            def add(self, _obj: Any) -> None:
+                return None
+
+            async def execute(self, *_args: object) -> Any:
+                if outer.mode == "fail_exec":
+                    raise _make_exc("postgres connection lost")
+                if outer.mode == "hang_exec":
+                    import asyncio
+
+                    await asyncio.Future()
+                return None
+
+            async def commit(self) -> None:
+                if outer.mode == "fail_exec":
+                    raise _make_exc("postgres commit failed")
+                if outer.mode == "hang_exec":
+                    import asyncio
+
+                    await asyncio.Future()
+
+            async def refresh(self, _obj: Any) -> None:
+                return None
+
+        return _SessionCM()
+
+
+class _ReadyFakeRedis(FakeRedis):
+    async def ping(self) -> bool:
+        return True
+
+
+def test_db_unavailable_failing_session_returns_503_while_cached_keys_work(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from app.db.log_writer import RequestLogWriter
+    from app.metrics import GatewayMetrics
+
+    fake_redis = _ReadyFakeRedis()
+    switch_sf = _SwitchableSessionFactory(FakeSessionFactory())
+    metrics = GatewayMetrics()
+    settings = Settings(
+        _env_file=None,
+        admin_token="db-outage-admin-secret",
+        db_connect_timeout_seconds=1.0,
+        db_fail_backoff_seconds=0.0,
+        semantic_cache_enabled=False,
+    )
+    app = create_app(
+        settings=settings,
+        session_factory=switch_sf,  # type: ignore[arg-type]
+        redis_client=fake_redis,  # type: ignore[arg-type]
+        log_writer=RequestLogWriter(None),
+        metrics=metrics,
+    )
+    admin_headers = {"Authorization": "Bearer db-outage-admin-secret"}
+
+    with TestClient(app) as client:
+        # Create two keys while DB is healthy; warm-cache only k1 in Redis
+        k1 = client.post("/admin/keys", json={"name": "cached"}, headers=admin_headers).json()
+        k2 = client.post("/admin/keys", json={"name": "uncached"}, headers=admin_headers).json()
+        assert (
+            client.get("/v1/models", headers={"Authorization": f"Bearer {k1['key']}"}).status_code
+            == 200
+        )
+
+        # Postgres goes down (connect error)
+        switch_sf.mode = "fail_enter"
+        _ = capsys.readouterr()
+
+        # 1. Cached key still works even with Postgres down
+        cached_ok = client.get("/v1/models", headers={"Authorization": f"Bearer {k1['key']}"})
+        assert cached_ok.status_code == 200
+
+        # 2. Uncached valid key & invalid key both fail closed with 503 service_unavailable
+        for raw in (k2["key"], "gw_live_unknown_while_db_down"):
+            r = client.get("/v1/models", headers={"Authorization": f"Bearer {raw}"})
+            assert r.status_code == 503
+            assert r.headers.get("Retry-After") is not None
+            body = r.json()
+            assert body == {
+                "error": {
+                    "message": "Database temporarily unavailable",
+                    "type": "service_unavailable_error",
+                    "code": "service_unavailable",
+                    "param": None,
+                }
+            }
+
+        # 3. Admin endpoints return 503 OpenAI error envelope + Retry-After (never 500)
+        for method, path, payload in [
+            ("GET", "/admin/keys", None),
+            ("POST", "/admin/keys", {"name": "fail-create"}),
+            ("GET", "/admin/usage", None),
+        ]:
+            resp = client.request(method, path, json=payload, headers=admin_headers)
+            assert resp.status_code == 503
+            assert resp.headers.get("Retry-After") is not None
+            assert resp.json()["error"]["code"] == "service_unavailable"
+            assert resp.json()["error"]["type"] == "service_unavailable_error"
+
+        # 4. /readyz returns 503 + Retry-After with postgres=unavailable
+        rz = client.get("/readyz")
+        assert rz.status_code == 503
+        assert rz.headers.get("Retry-After") is not None
+        assert rz.json()["checks"]["postgres"] == "unavailable"
+
+        # 5. Concise warning logs without traceback spam + bounded metrics
+        out = capsys.readouterr().out
+        assert "postgres_unavailable" in out
+        assert "Traceback" not in out
+
+        auth_errs = metrics.db_errors_total.labels(component="auth", reason="connect_error")
+        admin_errs = metrics.db_errors_total.labels(component="admin", reason="connect_error")
+        readyz_errs = metrics.db_errors_total.labels(component="readyz", reason="connect_error")
+        assert auth_errs._value.get() == 2
+        assert admin_errs._value.get() == 3
+        assert readyz_errs._value.get() == 1
+
+
+@pytest.mark.parametrize("hang_mode", ["hang_enter", "hang_exec"])
+def test_db_unavailable_hanging_session_returns_503_within_connect_timeout(
+    hang_mode: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import time
+
+    from app.db.log_writer import RequestLogWriter
+    from app.metrics import GatewayMetrics
+
+    fake_redis = _ReadyFakeRedis()
+    switch_sf = _SwitchableSessionFactory(FakeSessionFactory())
+    switch_sf.mode = hang_mode
+    metrics = GatewayMetrics()
+    settings = Settings(
+        _env_file=None,
+        admin_token="hang-test-admin-secret",
+        db_connect_timeout_seconds=0.05,
+        db_command_timeout_seconds=0.05,
+        db_fail_backoff_seconds=0.0,
+        semantic_cache_enabled=False,
+    )
+    app = create_app(
+        settings=settings,
+        session_factory=switch_sf,  # type: ignore[arg-type]
+        redis_client=fake_redis,  # type: ignore[arg-type]
+        log_writer=RequestLogWriter(None),
+        metrics=metrics,
+    )
+    admin_headers = {"Authorization": "Bearer hang-test-admin-secret"}
+
+    with TestClient(app) as client:
+        _ = capsys.readouterr()
+        t0 = time.monotonic()
+        r_auth = client.get("/v1/models", headers={"Authorization": "Bearer gw_live_hung"})
+        r_admin = client.get("/admin/keys", headers=admin_headers)
+        r_ready = client.get("/readyz")
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 1.0
+        for resp in (r_auth, r_admin):
+            assert resp.status_code == 503
+            assert resp.headers.get("Retry-After") is not None
+            assert resp.json()["error"]["code"] == "service_unavailable"
+        assert r_ready.status_code == 503
+        assert r_ready.headers.get("Retry-After") is not None
+        assert r_ready.json()["checks"]["postgres"] == "unavailable"
+
+        out = capsys.readouterr().out
+        assert "postgres_unavailable" in out
+        assert "Traceback" not in out
+        assert (
+            metrics.db_errors_total.labels(component="auth", reason="timeout")._value.get() == 1
+        )
+        assert (
+            metrics.db_errors_total.labels(component="admin", reason="timeout")._value.get() == 1
+        )
+        assert (
+            metrics.db_errors_total.labels(component="readyz", reason="timeout")._value.get() == 1
+        )
+
+
+def test_db_fail_backoff_skips_db_immediately_and_recovers_after_window() -> None:
+    from app.core.redis_backoff import DatabaseBackoff
+    from app.db.log_writer import RequestLogWriter
+    from app.metrics import GatewayMetrics
+
+    now = 100.0
+    fake_redis = _ReadyFakeRedis()
+    switch_sf = _SwitchableSessionFactory(FakeSessionFactory())
+    metrics = GatewayMetrics()
+    db_backoff = DatabaseBackoff(backoff_seconds=5.0, clock=lambda: now)
+    settings = Settings(
+        _env_file=None,
+        admin_token="backoff-admin-secret",
+        db_connect_timeout_seconds=1.0,
+        db_fail_backoff_seconds=5.0,
+        semantic_cache_enabled=False,
+    )
+    app = create_app(
+        settings=settings,
+        session_factory=switch_sf,  # type: ignore[arg-type]
+        redis_client=fake_redis,  # type: ignore[arg-type]
+        log_writer=RequestLogWriter(None),
+        metrics=metrics,
+        db_backoff=db_backoff,
+    )
+    admin_headers = {"Authorization": "Bearer backoff-admin-secret"}
+
+    with TestClient(app) as client:
+        k_cached = client.post(
+            "/admin/keys", json={"name": "backoff-cached"}, headers=admin_headers
+        ).json()
+        k_uncached = client.post(
+            "/admin/keys", json={"name": "backoff-uncached"}, headers=admin_headers
+        ).json()
+        # Populate Redis cache for k_cached only
+        assert (
+            client.get(
+                "/v1/models", headers={"Authorization": f"Bearer {k_cached['key']}"}
+            ).status_code
+            == 200
+        )
+
+        # Reset call counter then pause/fail Postgres
+        switch_sf.calls = 0
+        switch_sf.mode = "fail_exec"
+
+        # 1st uncached failure hits Postgres once and opens the 5s backoff window
+        first_fail = client.get(
+            "/v1/models", headers={"Authorization": f"Bearer {k_uncached['key']}"}
+        )
+        assert first_fail.status_code == 503
+        assert first_fail.json()["error"]["code"] == "service_unavailable"
+        assert first_fail.headers.get("Retry-After") == "5"
+        assert switch_sf.calls == 1
+
+        # Subsequent uncached requests during backoff do NOT touch DB and increment skipped metric
+        now = 101.2
+        skip_1 = client.get(
+            "/v1/models", headers={"Authorization": f"Bearer {k_uncached['key']}"}
+        )
+        skip_2 = client.get(
+            "/v1/models", headers={"Authorization": "Bearer gw_live_still_skipped"}
+        )
+        assert skip_1.status_code == 503
+        assert skip_2.status_code == 503
+        assert skip_1.headers.get("Retry-After") == "4"
+        assert switch_sf.calls == 1  # DB untouched!
+        assert metrics.db_backoff_skipped_total.labels(component="auth")._value.get() == 2
+
+        # Redis-cached key still works throughout the backoff window without touching DB
+        cached_resp = client.get(
+            "/v1/models", headers={"Authorization": f"Bearer {k_cached['key']}"}
+        )
+        assert cached_resp.status_code == 200
+        assert switch_sf.calls == 1
+
+        # Backoff expires and Postgres recovers -> uncached key queries DB and succeeds
+        now = 105.0
+        switch_sf.mode = "ok"
+        recovered = client.get(
+            "/v1/models", headers={"Authorization": f"Bearer {k_uncached['key']}"}
+        )
+        assert recovered.status_code == 200
+        assert switch_sf.calls == 2
+
+        # Invalid uncached key after recovery returns 401 cleanly
+        bad = client.get("/v1/models", headers={"Authorization": "Bearer gw_live_invalid_now"})
+        assert bad.status_code == 401
+        assert switch_sf.calls == 3
+
+
+def test_db_error_narrowing_maps_real_db_errors_to_503_and_keeps_runtime_error_500(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from asyncpg import exceptions as asyncpg_exceptions
+    from sqlalchemy.exc import OperationalError, ProgrammingError
+
+    from app.core.redis_backoff import DatabaseBackoff
+    from app.db.log_writer import RequestLogWriter
+    from app.metrics import GatewayMetrics
+
+    fake_redis = _ReadyFakeRedis()
+    switch_sf = _SwitchableSessionFactory(FakeSessionFactory())
+    metrics = GatewayMetrics()
+    db_backoff = DatabaseBackoff(backoff_seconds=5.0)
+    settings = Settings(
+        _env_file=None,
+        admin_token="narrowing-admin-secret",
+        db_connect_timeout_seconds=1.0,
+        db_fail_backoff_seconds=5.0,
+        semantic_cache_enabled=False,
+    )
+    app = create_app(
+        settings=settings,
+        session_factory=switch_sf,  # type: ignore[arg-type]
+        redis_client=fake_redis,  # type: ignore[arg-type]
+        log_writer=RequestLogWriter(None),
+        metrics=metrics,
+        db_backoff=db_backoff,
+    )
+    admin_headers = {"Authorization": "Bearer narrowing-admin-secret"}
+    auth_headers = {"Authorization": "Bearer gw_live_uncached_narrowing"}
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        # 1. Real SQLAlchemy & asyncpg transient DB errors map to 503 service_unavailable
+        transient_factories = [
+            lambda: asyncpg_exceptions.CannotConnectNowError("pg starting up"),
+            lambda: OperationalError("SELECT 1", {}, ConnectionRefusedError("conn refused")),
+            lambda: asyncpg_exceptions.QueryCanceledError("statement timeout"),
+        ]
+        for factory in transient_factories:
+            db_backoff.record_success()
+            switch_sf.mode = "fail_exec"
+            switch_sf.exc_factory = factory
+            _ = capsys.readouterr()
+
+            r_admin = client.get("/admin/keys", headers=admin_headers)
+            r_auth = client.get("/v1/models", headers=auth_headers)
+            r_ready = client.get("/readyz")
+
+            assert r_admin.status_code == 503
+            assert r_admin.json()["error"]["code"] == "service_unavailable"
+            assert r_auth.status_code == 503
+            assert r_auth.json()["error"]["code"] == "service_unavailable"
+            assert r_ready.status_code == 503
+            assert r_ready.json()["checks"]["postgres"] == "unavailable"
+            assert "Traceback" not in capsys.readouterr().out
+
+        # 2. Non-transient programming errors (RuntimeError, ProgrammingError) stay 500 + traceback
+        db_backoff.record_success()
+        for mode in ("fail_enter", "fail_exec"):
+            for bug_factory in (
+                lambda: RuntimeError("unexpected programming bug"),
+                lambda: ProgrammingError("SELECT 1", {}, ValueError("bad sql syntax")),
+            ):
+                switch_sf.mode = mode
+                switch_sf.exc_factory = bug_factory
+                _ = capsys.readouterr()
+
+                r_admin_500 = client.get("/admin/keys", headers=admin_headers)
+                r_auth_500 = client.get("/v1/models", headers=auth_headers)
+                r_ready_500 = client.get("/readyz")
+
+                for resp in (r_admin_500, r_auth_500, r_ready_500):
+                    assert resp.status_code == 500
+                    assert resp.json()["error"]["code"] == "internal_error"
+
+                out = capsys.readouterr().out
+                assert "unhandled_exception" in out
+                assert "Traceback" in out
+                assert not db_backoff.should_skip()
+
+

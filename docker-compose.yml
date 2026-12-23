@@ -1,7 +1,8 @@
 services:
   gateway:
     build: .
-    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    command: sh -c "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --timeout-graceful-shutdown 15"
+    stop_grace_period: 35s
     ports:
       - "8000:8000"
     env_file:

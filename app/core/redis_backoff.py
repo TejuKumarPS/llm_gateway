@@ -1,11 +1,11 @@
-"""In-process short-circuit backoff state for transient Redis outages."""
+"""In-process short-circuit backoff state for transient Redis and Postgres outages."""
 
 import time
 from collections.abc import Callable
 
 
-class RedisBackoff:
-    """Tracks temporary Redis unavailability so requests skip waiting during outages."""
+class TimedBackoff:
+    """Tracks temporary dependency unavailability so requests fail fast during outages."""
 
     def __init__(
         self,
@@ -22,11 +22,25 @@ class RedisBackoff:
             return False
         return self._clock() < self._skip_until
 
+    def remaining_seconds(self) -> float:
+        """Return remaining seconds in the active backoff window, or `0.0`."""
+        if self.backoff_seconds <= 0.0 or self._skip_until is None:
+            return 0.0
+        return max(0.0, self._skip_until - self._clock())
+
     def record_failure(self) -> None:
-        """Open the backoff window after a Redis error or timeout."""
+        """Open the backoff window after an error or timeout."""
         if self.backoff_seconds > 0.0:
             self._skip_until = self._clock() + self.backoff_seconds
 
     def record_success(self) -> None:
-        """Clear any active backoff window after a successful Redis call."""
+        """Clear any active backoff window after a successful call."""
         self._skip_until = None
+
+
+class RedisBackoff(TimedBackoff):
+    """Short-circuit backoff window for transient Redis outages."""
+
+
+class DatabaseBackoff(TimedBackoff):
+    """Short-circuit backoff window for transient Postgres outages."""
