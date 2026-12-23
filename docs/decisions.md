@@ -146,34 +146,33 @@ Short, dated engineering notes capturing key trade-offs, deferred work, and know
 - **Context:** All `250` candidate rows in `bench/scratch/semantic_candidates_to_label.csv` were labelled by hand and scored via `python -m bench.threshold_sweep --evaluate-labels bench/scratch/semantic_candidates_to_label.csv`, producing [bench/results/semantic_labels_evaluation.md](../bench/results/semantic_labels_evaluation.md) and [bench/results/semantic_labels_evaluation.json](../bench/results/semantic_labels_evaluation.json).
 - **Labelling rule & sample composition:**
   - **Prompt equivalence:** Because `mock_llm` returned the identical deterministic placeholder string for both `cached_response` and `fresh_response` across all `250/250` rows, labels judge **prompt equivalence** (whether returning the cached prompt's answer for the query prompt would be valid) rather than differing mock outputs.
-  - **Label counts & skew:** `164` labelled `correct` and `86` labelled `incorrect` (`250` total; `77` rejected by `SemanticGuard` — all `77` `incorrect`, `0` `correct`). The candidate sample (`>= 0.80`) is **enriched with synthetic/curated adversarial pairs** (`34.4%` incorrect) and only **`20/250` rows fall below `0.92`**, leaving `230` rows at `>= 0.92`.
+  - **Label counts & skew:** `165` labelled `correct` and `85` labelled `incorrect` (`250` total; `77` rejected by `SemanticGuard` — all `77` `incorrect`, `0` `correct`). The candidate sample (`>= 0.80`) is **enriched with synthetic/curated adversarial pairs** (`34.0%` incorrect) and only **`20/250` rows fall below `0.92`**, leaving `230` rows at `>= 0.92`.
 - **Measured precision (`No-Guard` vs `With-Guard`) with 95% Wilson CIs:**
 
 | Threshold | No-Guard Precision (Correct/Matched, 95% CI) | With-Guard Precision (Correct/Matched, 95% CI) | Guard Rejected |
 |---:|---|---|---:|
-| 0.80 | 65.6% (164/250, [59.5%, 71.2%]) | 94.8% (164/173, [90.4%, 97.2%]) | 77 |
-| 0.82 | 65.6% (164/250, [59.5%, 71.2%]) | 94.8% (164/173, [90.4%, 97.2%]) | 77 |
-| 0.84 | 65.7% (163/248, [59.6%, 71.4%]) | 94.8% (163/172, [90.4%, 97.2%]) | 76 |
-| 0.86 | 66.8% (163/244, [60.7%, 72.4%]) | 94.8% (163/172, [90.4%, 97.2%]) | 72 |
-| 0.88 | 67.5% (162/240, [61.3%, 73.1%]) | 94.7% (162/171, [90.3%, 97.2%]) | 69 |
-| 0.90 | 68.2% (161/236, [62.0%, 73.8%]) | 94.7% (161/170, [90.2%, 97.2%]) | 66 |
-| 0.92 | 69.6% (160/230, [63.3%, 75.1%]) | 95.2% (160/168, [90.9%, 97.6%]) | 62 |
-| 0.94 | 70.3% (147/209, [63.8%, 76.1%]) | 95.5% (147/154, [90.9%, 97.8%]) | 55 |
-| 0.96 | 68.7% (112/163, [61.2%, 75.3%]) | 94.9% (112/118, [89.3%, 97.7%]) | 45 |
-| 0.98 | 63.2% (43/68, [51.4%, 73.7%]) | 89.6% (43/48, [77.8%, 95.5%]) | 20 |
+| 0.80 | 66.0% (165/250, [59.9%, 71.6%]) | 95.4% (165/173, [91.1%, 97.6%]) | 77 |
+| 0.82 | 66.0% (165/250, [59.9%, 71.6%]) | 95.4% (165/173, [91.1%, 97.6%]) | 77 |
+| 0.84 | 66.1% (164/248, [60.0%, 71.7%]) | 95.3% (164/172, [91.1%, 97.6%]) | 76 |
+| 0.86 | 67.2% (164/244, [61.1%, 72.8%]) | 95.3% (164/172, [91.1%, 97.6%]) | 72 |
+| 0.88 | 67.9% (163/240, [61.8%, 73.5%]) | 95.3% (163/171, [91.0%, 97.6%]) | 69 |
+| 0.90 | 68.6% (162/236, [62.5%, 74.2%]) | 95.3% (162/170, [91.0%, 97.6%]) | 66 |
+| 0.92 | 70.0% (161/230, [63.8%, 75.5%]) | 95.8% (161/168, [91.6%, 98.0%]) | 62 |
+| 0.94 | 70.8% (148/209, [64.3%, 76.6%]) | 96.1% (148/154, [91.8%, 98.2%]) | 55 |
+| 0.96 | 69.3% (113/163, [61.9%, 75.9%]) | 95.8% (113/118, [90.5%, 98.2%]) | 45 |
+| 0.98 | 64.7% (44/68, [52.8%, 75.0%]) | 91.7% (44/48, [80.5%, 96.7%]) | 20 |
 
 - **Decisions:**
   - **Pre-committed rule was NOT satisfied:** `rule_satisfied` is `false` across all thresholds (`0.80`–`0.98`) because no threshold satisfies the `<= 3.0%` near-miss wrong-hit rate bound (`7.6%` at `0.92`, `4.7%` at `0.98` with guard; `70.6%` / `24.7%` without guard).
   - **Deliberately override the `0.98` tool fallback and keep `SEMANTIC_THRESHOLD=0.92`:** When the `<= 3.0%` rule fails, the evaluation script's automatic fallback selects `0.98` purely for having the lowest sweep near-miss rate. We intentionally reject `0.98` and retain `SEMANTIC_THRESHOLD=0.92` because moving `0.92 -> 0.98`:
     1. **Loses roughly two-thirds to three-quarters of paraphrase recall** (`90.3%` `271/300` -> `24.0%` `72/300`, a `73.4%` drop in paraphrase hits), and
-    2. **Does not improve precision** on the labelled candidates — with-guard precision drops from `95.2%` (`160/168`, CI `[90.9%, 97.6%]`) at `0.92` to `89.6%` (`43/48`, CI `[77.8%, 95.5%]`) at `0.98` (and no-guard precision falls from `69.6%` to `63.2%`) because valid paraphrases fall below `0.98` faster than the remaining high-similarity guard misses. Safety remains anchored in `SEMANTIC_CACHE_DEFAULT_ENABLED=false` (opt-in per key) rather than a destructive similarity cutoff.
-  - **Nine guard misses (`with_guard_incorrect = 9` at `0.80`–`0.90`, `8` at `0.92`):**
+    2. **Does not improve precision** on the labelled candidates — with-guard precision drops from `95.8%` (`161/168`, CI `[91.6%, 98.0%]`) at `0.92` to `91.7%` (`44/48`, CI `[80.5%, 96.7%]`) at `0.98` (and no-guard precision falls from `70.0%` to `64.7%`) because valid paraphrases fall below `0.98` faster than the remaining high-similarity guard misses. Safety remains anchored in `SEMANTIC_CACHE_DEFAULT_ENABLED=false` (opt-in per key) rather than a destructive similarity cutoff.
+  - **Eight guard misses (`with_guard_incorrect = 8` at `0.80`–`0.90`, `7` at `0.92`):**
     1. **Units (`2`):** lowercase unit scaling with identical digits (`10 mg` vs `10 g` at `0.925870`; `10 ms` vs `10 s` at `0.955092`).
     2. **Date order (`1`):** transposed MM/DD vs DD/MM dates sharing the same digits (`03/04/2025` vs `04/03/2025` at `0.998142`).
     3. **Implicit opposites (`3`):** non-curated lexical opposites (`rely on` vs `avoid` at `0.985627`, `rarely` vs `frequently` at `0.970020`, and `most` vs `least` at `0.911344`, the single miss `< 0.92`).
     4. **Swapped subjects (`1`):** agent/patient reversal with identical noun sets (`dog chases a cat` vs `cat chases a dog` at `0.995772`).
     5. **Double negation (`1`):** repeated negation token (`... do not?` vs `... do not not?` at `0.997218`) collapsed to identical `{"not"}` sets.
-    *(Note: the remaining `1` of `9` `incorrect` rows in `semantic_labels_evaluation.*` is a template-prefixed paraphrase at `0.982489` where duplicate CSV `human_label` columns disagreed — `correct` in column 4 vs `incorrect` in the trailing column read by `DictReader`.)*
   - **No tuning without a held-out set:** `SemanticGuard` rules must **not** be tuned or expanded against these `250` labelled rows without first collecting a separate, held-out evaluation set; overfitting rules to known failures invalidates precision estimates.
 
 ## 2026-12-15 — Upstream timeouts, bounded retries, and per-provider retry budget (S17)
