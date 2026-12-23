@@ -96,7 +96,11 @@ def create_app(
         if session_factory is not None:
             application.state.session_factory = session_factory
         else:
-            db_engine, sf = create_db_engine_and_sessionmaker(resolved_settings.database_url)
+            db_engine, sf = create_db_engine_and_sessionmaker(
+                resolved_settings.database_url,
+                connect_timeout_seconds=resolved_settings.db_connect_timeout_seconds,
+                command_timeout_seconds=resolved_settings.db_command_timeout_seconds,
+            )
             application.state.db_engine = db_engine
             application.state.session_factory = sf
 
@@ -113,13 +117,13 @@ def create_app(
         )
         application.state.redis_client = r_client
 
-        owns_log_writer = log_writer is None
         writer = (
             log_writer
             if log_writer is not None
             else RequestLogWriter(
                 application.state.session_factory,
                 maxsize=resolved_settings.log_queue_maxsize,
+                shutdown_timeout_seconds=resolved_settings.log_shutdown_timeout_seconds,
                 dropped_counter=DroppedLogsCounter(on_inc=resolved_metrics.inc_log_dropped),
                 failed_writes_counter=_MonotonicCounter(
                     on_inc=resolved_metrics.inc_log_write_failed
@@ -141,8 +145,7 @@ def create_app(
         try:
             yield
         finally:
-            if owns_log_writer:
-                await writer.stop()
+            await writer.stop()
             if owns_client:
                 await client.aclose()
             if owns_redis:

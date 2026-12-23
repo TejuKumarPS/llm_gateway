@@ -26,6 +26,8 @@ class Settings(BaseSettings):
         default="postgresql+asyncpg://postgres:postgres@postgres:5432/llm_gateway",
         repr=False,
     )
+    db_connect_timeout_seconds: float = Field(default=5.0, gt=0.0)
+    db_command_timeout_seconds: float = Field(default=10.0, gt=0.0)
     redis_url: str = Field(default="redis://redis:6379/0", repr=False)
     redis_fail_backoff_seconds: float = Field(default=5.0, ge=0.0)
     admin_token: str = Field(default=DEFAULT_ADMIN_TOKEN_PLACEHOLDER, repr=False)
@@ -53,6 +55,7 @@ class Settings(BaseSettings):
     log_prompts: bool = False
     log_level: str = "INFO"
     log_queue_maxsize: int = Field(default=10_000, ge=1)
+    log_shutdown_timeout_seconds: float = Field(default=10.0, gt=0.0)
     metrics_public: bool = False
     max_request_body_bytes: int = Field(default=1_048_576, ge=1)
     default_max_tokens: int = Field(default=1024, ge=1)
