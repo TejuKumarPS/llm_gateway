@@ -78,6 +78,19 @@ class Settings(BaseSettings):
     cache_max_entry_bytes: int = Field(default=524_288, ge=1)
     cache_stream_chunk_delay_ms: float = Field(default=0.0, ge=0.0)
 
+    # Timeouts, retries & retry budget (FR-6.1 / S17)
+    upstream_connect_timeout_seconds: float = Field(default=3.0, gt=0.0)
+    upstream_ttft_timeout_seconds: float = Field(default=15.0, gt=0.0)
+    upstream_stream_idle_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    upstream_total_timeout_seconds: float = Field(default=60.0, gt=0.0)
+    upstream_max_retries: int = Field(default=2, ge=0)
+    upstream_retry_base_delay_seconds: float = Field(default=0.25, ge=0.0)
+    upstream_retry_max_delay_seconds: float = Field(default=5.0, gt=0.0)
+    upstream_retry_after_max_seconds: float = Field(default=30.0, gt=0.0)
+    upstream_retry_budget_ratio: float = Field(default=0.20, ge=0.0, le=1.0)
+    upstream_retry_budget_window_seconds: float = Field(default=60.0, gt=0.0)
+    upstream_retry_budget_min_allowance: int = Field(default=2, ge=0)
+
     # Config paths
     models_config_path: Path = Path("config/models.yaml")
     pricing_config_path: Path = Path("config/pricing.yaml")

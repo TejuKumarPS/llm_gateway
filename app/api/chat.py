@@ -1,10 +1,14 @@
 """Chat completions proxy endpoint (`POST /v1/chat/completions`)."""
 
+import asyncio
 import json
+import random
 import time
+from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from typing import Annotated, Any
 
+import anyio
 import httpx
 import structlog
 from fastapi import APIRouter, Depends, Request
@@ -34,12 +38,24 @@ from app.pipeline.cache import (
     replay_cached_sse,
 )
 from app.pipeline.ratelimit import RPMRateLimiter
+from app.pipeline.retry import (
+    ClientDisconnectedError,
+    ProviderRetryBudget,
+    RetryConfig,
+    RetryExecutionError,
+    execute_with_retry,
+)
 from app.pipeline.semantic_cache import (
     SemanticCache,
     build_semantic_context_hash,
     extract_last_user_message,
 )
-from app.pipeline.streaming import StreamOutcome, stream_upstream_sse
+from app.pipeline.streaming import (
+    OpenedUpstreamStream,
+    StreamOutcome,
+    open_stream_with_first_chunk,
+    stream_upstream_sse,
+)
 from app.providers import ProviderError, build_provider
 
 logger = structlog.get_logger(__name__)
@@ -190,6 +206,7 @@ def _enqueue_request_log(
     latency_ms: float,
     ttfb_ms: float | None = None,
     similarity_score: float | None = None,
+    retries: int = 0,
     error_type: str | None = None,
 ) -> None:
     if log_writer is None:
@@ -213,6 +230,7 @@ def _enqueue_request_log(
             latency_ms=round(latency_ms, 3),
             ttfb_ms=ttfb_ms,
             similarity_score=similarity_score,
+            retries=retries,
             error_type=error_type,
         )
     )
@@ -316,15 +334,20 @@ async def chat_completions(
         )
         raise err
 
+    tpm_refunded = False
+
     async def _refund_reserved(actual_tokens: int) -> tuple[int, int] | None:
-        if rl_result.tpm_reserved <= 0:
+        nonlocal tpm_refunded
+        if tpm_refunded or rl_result.tpm_reserved <= 0:
             return None
-        return await rate_limiter.refund_tpm(
-            redis_client,
-            api_key,
-            reserved_tokens=rl_result.tpm_reserved,
-            actual_tokens=actual_tokens,
-        )
+        tpm_refunded = True
+        with anyio.CancelScope(shield=True):
+            return await rate_limiter.refund_tpm(
+                redis_client,
+                api_key,
+                reserved_tokens=rl_result.tpm_reserved,
+                actual_tokens=actual_tokens,
+            )
 
     try:
         candidate, route_reason = _resolve_candidate(payload.model, models_config)
@@ -524,6 +547,124 @@ async def chat_completions(
         **rl_result.headers(),
     }
 
+    retry_cfg = RetryConfig(
+        connect_timeout_seconds=settings.upstream_connect_timeout_seconds,
+        ttft_timeout_seconds=settings.upstream_ttft_timeout_seconds,
+        stream_idle_timeout_seconds=settings.upstream_stream_idle_timeout_seconds,
+        total_timeout_seconds=settings.upstream_total_timeout_seconds,
+        max_retries=settings.upstream_max_retries,
+        base_delay_seconds=settings.upstream_retry_base_delay_seconds,
+        max_delay_seconds=settings.upstream_retry_max_delay_seconds,
+        retry_after_max_seconds=settings.upstream_retry_after_max_seconds,
+    )
+    retry_clock: Callable[[], float] = getattr(request.app.state, "retry_clock", time.monotonic)
+    retry_sleep: Callable[[float], Awaitable[None]] = getattr(
+        request.app.state, "retry_sleep", asyncio.sleep
+    )
+    retry_rng: Callable[[], float] = getattr(request.app.state, "retry_rng", random.random)
+    retry_budget: ProviderRetryBudget = getattr(
+        request.app.state, "retry_budget", None
+    ) or ProviderRetryBudget(
+        ratio=settings.upstream_retry_budget_ratio,
+        window_seconds=settings.upstream_retry_budget_window_seconds,
+        min_allowance=settings.upstream_retry_budget_min_allowance,
+        clock=retry_clock,
+    )
+
+    on_retry = (
+        (lambda reason: metrics.record_retry(provider=safe_provider, reason=reason))
+        if metrics is not None
+        else None
+    )
+    on_timeout = (
+        (lambda t_kind: metrics.record_timeout(timeout_type=t_kind))
+        if metrics is not None
+        else None
+    )
+    on_budget_exhausted = (
+        (lambda: metrics.record_retry_budget_exhausted(provider=safe_provider))
+        if metrics is not None
+        else None
+    )
+
+    async def _record_disconnect(
+        *, stream_flag: bool, overhead_s: float, retries_count: int
+    ) -> Response:
+        await _refund_reserved(0)
+        elapsed_s = time.perf_counter() - req_start
+        if metrics is not None:
+            metrics.record_request(
+                status=499,
+                cache=cache_status,
+                provider=safe_provider,
+                model=safe_model,
+                duration_seconds=elapsed_s,
+                overhead_seconds=overhead_s,
+            )
+        _enqueue_request_log(
+            log_writer,
+            request=request,
+            api_key=api_key,
+            requested_model=payload.model,
+            resolved_provider=candidate.provider,
+            resolved_model=candidate.model,
+            route_reason=route_reason,
+            cache_status=cache_status,
+            status_code=499,
+            stream=stream_flag,
+            prompt_tokens=0,
+            completion_tokens=0,
+            tokens_estimated=stream_flag,
+            cost_usd=Decimal("0"),
+            latency_ms=elapsed_s * 1000.0,
+            retries=retries_count,
+            error_type="client_disconnected",
+        )
+        return Response(status_code=499)
+
+    def _record_upstream_failure(
+        *,
+        exc: ProviderError,
+        stream_flag: bool,
+        overhead_s: float,
+        retries_count: int,
+    ) -> GatewayError:
+        mapped = _map_provider_error(exc)
+        elapsed_s = time.perf_counter() - req_start
+        if metrics is not None:
+            metrics.record_upstream_error(
+                provider=safe_provider,
+                error_type=mapped.code or mapped.error_type,
+            )
+            metrics.record_request(
+                status=mapped.status_code,
+                cache=cache_status,
+                provider=safe_provider,
+                model=safe_model,
+                duration_seconds=elapsed_s,
+                overhead_seconds=overhead_s,
+            )
+        _enqueue_request_log(
+            log_writer,
+            request=request,
+            api_key=api_key,
+            requested_model=payload.model,
+            resolved_provider=candidate.provider,
+            resolved_model=candidate.model,
+            route_reason=route_reason,
+            cache_status=cache_status,
+            status_code=mapped.status_code,
+            stream=stream_flag,
+            prompt_tokens=0,
+            completion_tokens=0,
+            tokens_estimated=False,
+            cost_usd=Decimal("0"),
+            latency_ms=elapsed_s * 1000.0,
+            retries=retries_count,
+            error_type=mapped.code or mapped.error_type,
+        )
+        return mapped
+
     if payload.stream:
         strip_usage_chunk = False
         if not client_requested_usage and models_config.supports_stream_usage(
@@ -537,77 +678,67 @@ async def chat_completions(
             strip_usage_chunk = True
 
         pre_stream_overhead_s = time.perf_counter() - req_start
-        try:
-            upstream_stream = await provider.stream_chat_completion(upstream_payload)
-        except ProviderError as exc:
-            await _refund_reserved(0)
-            mapped = _map_provider_error(exc)
-            elapsed_s = time.perf_counter() - req_start
-            if metrics is not None:
-                metrics.record_upstream_error(
-                    provider=safe_provider,
-                    error_type=mapped.code or mapped.error_type,
-                )
-                metrics.record_request(
-                    status=mapped.status_code,
-                    cache=cache_status,
-                    provider=safe_provider,
-                    model=safe_model,
-                    duration_seconds=elapsed_s,
-                    overhead_seconds=pre_stream_overhead_s,
-                )
-            _enqueue_request_log(
-                log_writer,
-                request=request,
-                api_key=api_key,
-                requested_model=payload.model,
-                resolved_provider=candidate.provider,
-                resolved_model=candidate.model,
-                route_reason=route_reason,
-                cache_status=cache_status,
-                status_code=mapped.status_code,
-                stream=True,
-                prompt_tokens=0,
-                completion_tokens=0,
-                tokens_estimated=False,
-                cost_usd=Decimal("0"),
-                latency_ms=elapsed_s * 1000.0,
-                error_type=mapped.code or mapped.error_type,
+        stream_deadline = retry_clock() + retry_cfg.total_timeout_seconds
+
+        async def _stream_attempt(
+            attempt_timeout: httpx.Timeout, attempt_remaining: float
+        ) -> OpenedUpstreamStream:
+            raw_stream = await provider.stream_chat_completion(
+                upstream_payload, timeout=attempt_timeout
             )
-            raise mapped from exc
+            return await open_stream_with_first_chunk(
+                raw_stream,
+                provider_name=candidate.provider,
+                ttft_timeout_seconds=retry_cfg.ttft_timeout_seconds,
+                total_remaining_seconds=attempt_remaining,
+                strip_usage_chunk=strip_usage_chunk,
+                clock=retry_clock,
+            )
+
+        try:
+            retry_outcome = await execute_with_retry(
+                request=request,
+                provider_name=candidate.provider,
+                config=retry_cfg,
+                budget=retry_budget,
+                attempt_fn=_stream_attempt,
+                is_stream=True,
+                clock=retry_clock,
+                sleep_fn=retry_sleep,
+                rng=retry_rng,
+                on_retry=on_retry,
+                on_timeout=on_timeout,
+                on_budget_exhausted=on_budget_exhausted,
+            )
+        except ClientDisconnectedError as disc:
+            return await _record_disconnect(
+                stream_flag=True,
+                overhead_s=pre_stream_overhead_s,
+                retries_count=disc.retries,
+            )
+        except asyncio.CancelledError:
+            await _refund_reserved(0)
+            raise
+        except RetryExecutionError as r_exc:
+            await _refund_reserved(0)
+            mapped = _record_upstream_failure(
+                exc=r_exc.error,
+                stream_flag=True,
+                overhead_s=pre_stream_overhead_s,
+                retries_count=r_exc.retries,
+            )
+            raise mapped from r_exc.error
+
+        opened_stream = retry_outcome.value
+        stream_retries = retry_outcome.retries
 
         if await request.is_disconnected():
-            await upstream_stream.aclose()
-            await _refund_reserved(0)
-            elapsed_s = time.perf_counter() - req_start
-            if metrics is not None:
-                metrics.record_request(
-                    status=499,
-                    cache=cache_status,
-                    provider=safe_provider,
-                    model=safe_model,
-                    duration_seconds=elapsed_s,
-                    overhead_seconds=pre_stream_overhead_s,
-                )
-            _enqueue_request_log(
-                log_writer,
-                request=request,
-                api_key=api_key,
-                requested_model=payload.model,
-                resolved_provider=candidate.provider,
-                resolved_model=candidate.model,
-                route_reason=route_reason,
-                cache_status=cache_status,
-                status_code=499,
-                stream=True,
-                prompt_tokens=0,
-                completion_tokens=0,
-                tokens_estimated=True,
-                cost_usd=Decimal("0"),
-                latency_ms=elapsed_s * 1000.0,
-                error_type="client_disconnected",
+            await opened_stream.upstream.aclose()
+            return await _record_disconnect(
+                stream_flag=True,
+                overhead_s=pre_stream_overhead_s,
+                retries_count=stream_retries,
             )
-            return Response(status_code=499)
 
         async def _on_stream_complete(outcome: StreamOutcome) -> None:
             usage = outcome.usage
@@ -657,6 +788,8 @@ async def chat_completions(
                     completion_tokens=usage.completion_tokens,
                 )
                 metrics.record_cost(model=safe_model, cost_usd=float(cost_usd))
+                if outcome.stream_timeout_kind is not None:
+                    metrics.record_timeout(timeout_type=outcome.stream_timeout_kind)
                 if outcome.stream_error:
                     metrics.record_upstream_error(
                         provider=safe_provider,
@@ -679,66 +812,71 @@ async def chat_completions(
                 cost_usd=cost_usd,
                 latency_ms=total_s * 1000.0,
                 ttfb_ms=outcome.ttfb_ms,
+                retries=stream_retries,
                 error_type=error_type,
             )
 
         return StreamingResponse(
             stream_upstream_sse(
                 request=request,
-                upstream=upstream_stream,
+                upstream=opened_stream,
                 messages_payload=raw_messages,
                 provider_name=candidate.provider,
                 model_name=candidate.model,
                 on_complete=_on_stream_complete,
                 strip_usage_chunk=strip_usage_chunk,
+                idle_timeout_seconds=retry_cfg.stream_idle_timeout_seconds,
+                deadline_monotonic=stream_deadline,
+                clock=retry_clock,
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", **gateway_headers},
         )
 
-    upstream_start = time.perf_counter()
-    try:
-        result = await provider.chat_completion(upstream_payload)
-    except ProviderError as exc:
-        upstream_elapsed = time.perf_counter() - upstream_start
-        await _refund_reserved(0)
-        mapped = _map_provider_error(exc)
-        total_s = time.perf_counter() - req_start
-        overhead_s = max(0.0, total_s - upstream_elapsed)
-        if metrics is not None:
-            metrics.record_upstream_error(
-                provider=safe_provider,
-                error_type=mapped.code or mapped.error_type,
-            )
-            metrics.record_request(
-                status=mapped.status_code,
-                cache=cache_status,
-                provider=safe_provider,
-                model=safe_model,
-                duration_seconds=total_s,
-                overhead_seconds=overhead_s,
-            )
-        _enqueue_request_log(
-            log_writer,
-            request=request,
-            api_key=api_key,
-            requested_model=payload.model,
-            resolved_provider=candidate.provider,
-            resolved_model=candidate.model,
-            route_reason=route_reason,
-            cache_status=cache_status,
-            status_code=mapped.status_code,
-            stream=False,
-            prompt_tokens=0,
-            completion_tokens=0,
-            tokens_estimated=False,
-            cost_usd=Decimal("0"),
-            latency_ms=total_s * 1000.0,
-            error_type=mapped.code or mapped.error_type,
-        )
-        raise mapped from exc
+    async def _non_stream_attempt(
+        attempt_timeout: httpx.Timeout, _attempt_remaining: float
+    ) -> dict[str, Any]:
+        return await provider.chat_completion(upstream_payload, timeout=attempt_timeout)
 
-    upstream_elapsed = time.perf_counter() - upstream_start
+    pre_upstream_elapsed_s = time.perf_counter() - req_start
+    try:
+        ns_outcome = await execute_with_retry(
+            request=request,
+            provider_name=candidate.provider,
+            config=retry_cfg,
+            budget=retry_budget,
+            attempt_fn=_non_stream_attempt,
+            clock=retry_clock,
+            sleep_fn=retry_sleep,
+            rng=retry_rng,
+            on_retry=on_retry,
+            on_timeout=on_timeout,
+            on_budget_exhausted=on_budget_exhausted,
+        )
+    except ClientDisconnectedError as disc:
+        return await _record_disconnect(
+            stream_flag=False,
+            overhead_s=pre_upstream_elapsed_s,
+            retries_count=disc.retries,
+        )
+    except asyncio.CancelledError:
+        await _refund_reserved(0)
+        raise
+    except RetryExecutionError as r_exc:
+        await _refund_reserved(0)
+        total_s = time.perf_counter() - req_start
+        overhead_s = max(0.0, pre_upstream_elapsed_s)
+        mapped = _record_upstream_failure(
+            exc=r_exc.error,
+            stream_flag=False,
+            overhead_s=overhead_s,
+            retries_count=r_exc.retries,
+        )
+        raise mapped from r_exc.error
+
+    result = ns_outcome.value
+    ns_retries = ns_outcome.retries
+    upstream_elapsed = ns_outcome.upstream_elapsed_s
     if eligibility.eligible:
         if exact_cache is not None and cache_hash is not None:
             await exact_cache.set(redis_client, cache_hash, result)
@@ -807,5 +945,6 @@ async def chat_completions(
         tokens_estimated=tokens_estimated,
         cost_usd=cost_usd,
         latency_ms=total_s * 1000.0,
+        retries=ns_retries,
     )
     return JSONResponse(status_code=200, content=result, headers=gateway_headers)

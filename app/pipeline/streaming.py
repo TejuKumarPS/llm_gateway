@@ -39,6 +39,7 @@ class StreamOutcome:
     cancelled: bool
     stream_error: str | None
     stream_error_code: str | None = None
+    stream_timeout_kind: str | None = None
     completion_response: dict[str, Any] | None = None
 
 
@@ -183,6 +184,19 @@ class SSEAccumulator:
         }
 
 
+@dataclass(slots=True)
+class OpenedUpstreamStream:
+    """An open upstream SSE stream after its first client-forwardable chunk arrived."""
+
+    upstream: UpstreamStream
+    iterator: AsyncIterator[bytes]
+    first_client_bytes: bytes
+    event_buffer: bytes
+    accumulator: SSEAccumulator
+    start_clock: float
+    ttfb_ms: float
+
+
 def _format_sse_error(message: str, code: str) -> bytes:
     """Format an OpenAI-style SSE error frame followed by `data: [DONE]`."""
     error_event = {
@@ -251,39 +265,91 @@ def _strip_usage_from_sse_event(event_bytes: bytes) -> bytes | None:
     return ("\n".join(kept_lines) + "\n\n").encode("utf-8")
 
 
-async def stream_upstream_sse(
-    request: Request,
+async def open_stream_with_first_chunk(
     upstream: UpstreamStream,
-    messages_payload: list[dict[str, Any]],
-    provider_name: str,
-    model_name: str,
-    on_complete: Callable[[StreamOutcome], Awaitable[None]] | None = None,
     *,
+    provider_name: str,
+    ttft_timeout_seconds: float,
+    total_remaining_seconds: float,
     strip_usage_chunk: bool = False,
-) -> AsyncIterator[bytes]:
-    """Forward upstream SSE bytes immediately and close upstream on disconnect or completion."""
+    clock: Callable[[], float] = time.monotonic,
+) -> "OpenedUpstreamStream":
+    """Await the first forwardable SSE chunk within TTFT/total deadline, else close & raise."""
+    start_clock = clock()
+    deadline = start_clock + total_remaining_seconds
     accumulator = SSEAccumulator()
-    start = time.perf_counter()
-    ttfb_ms: float | None = None
-    cancelled = False
-    stream_error: str | None = None
-    stream_error_code: str | None = None
     event_buffer = b""
+    upstream_iter = upstream.iter_bytes().__aiter__()
 
     try:
-        async for chunk in upstream.iter_bytes():
-            if await request.is_disconnected():
-                cancelled = True
-                break
+        while True:
+            rem_total = deadline - clock()
+            if rem_total <= 0.0:
+                raise ProviderError(
+                    f"Upstream provider '{provider_name}' exceeded total deadline",
+                    provider=provider_name,
+                    status_code=504,
+                    retryable=False,
+                    timeout_kind="total",
+                    error_reason="timeout",
+                )
+            read_budget = min(ttft_timeout_seconds, rem_total)
+            try:
+                chunk = await asyncio.wait_for(upstream_iter.__anext__(), timeout=read_budget)
+            except TimeoutError as exc:
+                rem_after = deadline - clock()
+                t_kind = (
+                    "total"
+                    if (rem_after <= 0.0 or rem_total <= ttft_timeout_seconds)
+                    else "ttft"
+                )
+                raise ProviderError(
+                    f"Upstream provider '{provider_name}' timed out waiting for first chunk",
+                    provider=provider_name,
+                    status_code=504,
+                    retryable=(t_kind == "ttft"),
+                    timeout_kind=t_kind,
+                    error_reason="timeout",
+                ) from exc
+            except StopAsyncIteration as exc:
+                if strip_usage_chunk and event_buffer:
+                    accumulator.feed(event_buffer)
+                    filtered_tail = _strip_usage_from_sse_event(event_buffer)
+                    event_buffer = b""
+                    if filtered_tail:
+                        ttfb_ms = round(max(0.0, clock() - start_clock) * 1000.0, 3)
+                        return OpenedUpstreamStream(
+                            upstream=upstream,
+                            iterator=upstream_iter,
+                            first_client_bytes=filtered_tail,
+                            event_buffer=event_buffer,
+                            accumulator=accumulator,
+                            start_clock=start_clock,
+                            ttfb_ms=ttfb_ms,
+                        )
+                raise ProviderError(
+                    f"Upstream stream from '{provider_name}' closed before first byte",
+                    provider=provider_name,
+                    status_code=502,
+                    retryable=True,
+                    error_reason="connect_error",
+                ) from exc
+
             if not chunk:
                 continue
 
             if not strip_usage_chunk:
-                if ttfb_ms is None:
-                    ttfb_ms = round((time.perf_counter() - start) * 1000.0, 3)
                 accumulator.feed(chunk)
-                yield chunk
-                continue
+                ttfb_ms = round(max(0.0, clock() - start_clock) * 1000.0, 3)
+                return OpenedUpstreamStream(
+                    upstream=upstream,
+                    iterator=upstream_iter,
+                    first_client_bytes=chunk,
+                    event_buffer=event_buffer,
+                    accumulator=accumulator,
+                    start_clock=start_clock,
+                    ttfb_ms=ttfb_ms,
+                )
 
             event_buffer += chunk
             while (split := _split_sse_event(event_buffer)) is not None:
@@ -291,37 +357,175 @@ async def stream_upstream_sse(
                 accumulator.feed(event_bytes)
                 filtered = _strip_usage_from_sse_event(event_bytes)
                 if filtered:
-                    if ttfb_ms is None:
-                        ttfb_ms = round((time.perf_counter() - start) * 1000.0, 3)
-                    yield filtered
-        else:
-            if strip_usage_chunk and event_buffer:
-                accumulator.feed(event_buffer)
-                filtered_tail = _strip_usage_from_sse_event(event_buffer)
-                event_buffer = b""
-                if filtered_tail:
-                    if ttfb_ms is None:
-                        ttfb_ms = round((time.perf_counter() - start) * 1000.0, 3)
-                    yield filtered_tail
+                    ttfb_ms = round(max(0.0, clock() - start_clock) * 1000.0, 3)
+                    return OpenedUpstreamStream(
+                        upstream=upstream,
+                        iterator=upstream_iter,
+                        first_client_bytes=filtered,
+                        event_buffer=event_buffer,
+                        accumulator=accumulator,
+                        start_clock=start_clock,
+                        ttfb_ms=ttfb_ms,
+                    )
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            await upstream.aclose()
+        raise
 
-            accumulator.flush()
-            if not accumulator.saw_done and not await request.is_disconnected():
-                stream_error = "missing_done"
-                stream_error_code = "missing_done"
-                yield _format_sse_error(
-                    "Upstream stream ended without [DONE]",
-                    code="stream_incomplete",
+
+async def stream_upstream_sse(
+    request: Request,
+    upstream: UpstreamStream | OpenedUpstreamStream,
+    messages_payload: list[dict[str, Any]],
+    provider_name: str,
+    model_name: str,
+    on_complete: Callable[[StreamOutcome], Awaitable[None]] | None = None,
+    *,
+    strip_usage_chunk: bool = False,
+    idle_timeout_seconds: float | None = None,
+    deadline_monotonic: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> AsyncIterator[bytes]:
+    """Forward upstream SSE bytes immediately and close upstream on disconnect or completion."""
+    if isinstance(upstream, OpenedUpstreamStream):
+        raw_upstream = upstream.upstream
+        upstream_iter = upstream.iterator
+        accumulator = upstream.accumulator
+        event_buffer = upstream.event_buffer
+        start = upstream.start_clock
+        ttfb_ms: float | None = upstream.ttfb_ms
+        pending_first: bytes | None = upstream.first_client_bytes
+    else:
+        raw_upstream = upstream
+        upstream_iter = raw_upstream.iter_bytes().__aiter__()
+        accumulator = SSEAccumulator()
+        event_buffer = b""
+        start = clock()
+        ttfb_ms = None
+        pending_first = None
+
+    cancelled = False
+    stream_error: str | None = None
+    stream_error_code: str | None = None
+    stream_timeout_kind: str | None = None
+
+    async def _next_chunk() -> bytes:
+        rem_total: float | None = None
+        read_timeout: float | None = idle_timeout_seconds
+        if deadline_monotonic is not None:
+            rem_total = deadline_monotonic - clock()
+            if rem_total <= 0.0:
+                raise ProviderError(
+                    f"Upstream stream from '{provider_name}' exceeded total request deadline",
+                    provider=provider_name,
+                    status_code=504,
+                    retryable=False,
+                    timeout_kind="total",
+                    error_reason="timeout",
                 )
+            read_timeout = (
+                min(idle_timeout_seconds, rem_total)
+                if idle_timeout_seconds is not None
+                else rem_total
+            )
+        if read_timeout is None:
+            return await upstream_iter.__anext__()
+        try:
+            return await asyncio.wait_for(upstream_iter.__anext__(), timeout=read_timeout)
+        except TimeoutError as exc:
+            is_total = (
+                deadline_monotonic is not None
+                and rem_total is not None
+                and (
+                    (deadline_monotonic - clock()) <= 0.0
+                    or (idle_timeout_seconds is not None and rem_total <= idle_timeout_seconds)
+                    or idle_timeout_seconds is None
+                )
+            )
+            t_kind = "total" if is_total else "idle"
+            msg = (
+                f"Upstream stream from '{provider_name}' exceeded total deadline"
+                if t_kind == "total"
+                else f"Upstream stream from '{provider_name}' idle timeout after "
+                f"{idle_timeout_seconds}s"
+            )
+            raise ProviderError(
+                msg,
+                provider=provider_name,
+                status_code=504,
+                retryable=False,
+                timeout_kind=t_kind,
+                error_reason="timeout",
+            ) from exc
+
+    try:
+        if pending_first is not None:
+            if await request.is_disconnected():
+                cancelled = True
+            else:
+                yield pending_first
+                pending_first = None
+
+        if not cancelled:
+            while True:
+                if await request.is_disconnected():
+                    cancelled = True
+                    break
+                try:
+                    chunk = await _next_chunk()
+                except StopAsyncIteration:
+                    break
+                if await request.is_disconnected():
+                    cancelled = True
+                    break
+                if not chunk:
+                    continue
+
+                if not strip_usage_chunk:
+                    if ttfb_ms is None:
+                        ttfb_ms = round(max(0.0, clock() - start) * 1000.0, 3)
+                    accumulator.feed(chunk)
+                    yield chunk
+                    continue
+
+                event_buffer += chunk
+                while (split := _split_sse_event(event_buffer)) is not None:
+                    event_bytes, event_buffer = split
+                    accumulator.feed(event_bytes)
+                    filtered = _strip_usage_from_sse_event(event_bytes)
+                    if filtered:
+                        if ttfb_ms is None:
+                            ttfb_ms = round(max(0.0, clock() - start) * 1000.0, 3)
+                        yield filtered
+            if not cancelled:
+                if strip_usage_chunk and event_buffer:
+                    accumulator.feed(event_buffer)
+                    filtered_tail = _strip_usage_from_sse_event(event_buffer)
+                    event_buffer = b""
+                    if filtered_tail:
+                        if ttfb_ms is None:
+                            ttfb_ms = round(max(0.0, clock() - start) * 1000.0, 3)
+                        yield filtered_tail
+
+                accumulator.flush()
+                if not accumulator.saw_done and not await request.is_disconnected():
+                    stream_error = "missing_done"
+                    stream_error_code = "missing_done"
+                    yield _format_sse_error(
+                        "Upstream stream ended without [DONE]",
+                        code="stream_incomplete",
+                    )
     except (asyncio.CancelledError, GeneratorExit):
         cancelled = True
         raise
     except ProviderError as exc:
         stream_error = exc.message
+        stream_timeout_kind = exc.timeout_kind
         stream_error_code = "gateway_timeout" if exc.status_code == 504 else "stream_interrupted"
         yield _format_sse_error(exc.message, code="stream_interrupted")
     finally:
         usage, content = accumulator.finalize(messages_payload)
-        duration_ms = round((time.perf_counter() - start) * 1000.0, 3)
+        duration_ms = round(max(0.0, clock() - start) * 1000.0, 3)
         completion_response: dict[str, Any] | None = None
         if (
             not cancelled
@@ -340,11 +544,12 @@ async def stream_upstream_sse(
             cancelled=cancelled,
             stream_error=stream_error,
             stream_error_code=stream_error_code,
+            stream_timeout_kind=stream_timeout_kind,
             completion_response=completion_response,
         )
         # Shield cleanup and completion callbacks so client disconnects still refund & log.
         with anyio.CancelScope(shield=True):
-            await upstream.aclose()
+            await raw_upstream.aclose()
             if on_complete is not None:
                 try:
                     await on_complete(outcome)
@@ -362,6 +567,7 @@ async def stream_upstream_sse(
             finish_reason=accumulator.finish_reason,
             cancelled=cancelled,
             stream_error=stream_error,
+            stream_timeout_kind=stream_timeout_kind,
             ttfb_ms=ttfb_ms,
             duration_ms=duration_ms,
         )

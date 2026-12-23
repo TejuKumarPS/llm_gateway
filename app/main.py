@@ -1,7 +1,9 @@
 """LLM Gateway - FastAPI application entry point."""
 
 import asyncio
-from collections.abc import AsyncIterator
+import random
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 import httpx
@@ -32,6 +34,7 @@ from app.db.session import create_db_engine_and_sessionmaker
 from app.metrics import GatewayMetrics
 from app.pipeline.cache import ExactCache
 from app.pipeline.ratelimit import FailOpenCounter, RPMRateLimiter
+from app.pipeline.retry import ProviderRetryBudget
 from app.pipeline.semantic_cache import (
     DeterministicFakeEmbedder,
     SemanticCache,
@@ -51,6 +54,10 @@ def create_app(
     metrics: GatewayMetrics | None = None,
     exact_cache: ExactCache | None = None,
     semantic_cache: SemanticCache | None = None,
+    retry_budget: ProviderRetryBudget | None = None,
+    retry_clock: Callable[[], float] | None = None,
+    retry_sleep: Callable[[float], Awaitable[None]] | None = None,
+    retry_rng: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Build and return the configured FastAPI application."""
     resolved_settings = settings or Settings()
@@ -86,7 +93,12 @@ def create_app(
             if http_client is not None
             else httpx.AsyncClient(
                 limits=httpx.Limits(max_connections=200, max_keepalive_connections=50),
-                timeout=httpx.Timeout(connect=3.0, read=60.0, write=15.0, pool=5.0),
+                timeout=httpx.Timeout(
+                    connect=resolved_settings.upstream_connect_timeout_seconds,
+                    read=resolved_settings.upstream_ttft_timeout_seconds,
+                    write=resolved_settings.upstream_ttft_timeout_seconds,
+                    pool=resolved_settings.upstream_connect_timeout_seconds,
+                ),
             )
         )
         application.state.http_client = client
@@ -178,6 +190,16 @@ def create_app(
         max_entries=resolved_settings.cache_max_entries,
         max_entry_bytes=resolved_settings.cache_max_entry_bytes,
         backoff=redis_backoff,
+    )
+    resolved_retry_clock = retry_clock or time.monotonic
+    application.state.retry_clock = resolved_retry_clock
+    application.state.retry_sleep = retry_sleep or asyncio.sleep
+    application.state.retry_rng = retry_rng or random.random
+    application.state.retry_budget = retry_budget or ProviderRetryBudget(
+        ratio=resolved_settings.upstream_retry_budget_ratio,
+        window_seconds=resolved_settings.upstream_retry_budget_window_seconds,
+        min_allowance=resolved_settings.upstream_retry_budget_min_allowance,
+        clock=resolved_retry_clock,
     )
     if semantic_cache is not None:
         resolved_semantic_cache = semantic_cache

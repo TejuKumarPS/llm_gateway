@@ -48,6 +48,8 @@ DURATION_BUCKETS = (
 _KNOWN_PROVIDERS = frozenset({"mock", "openai", "groq", "none"})
 _KNOWN_CACHE_STATUSES = frozenset({"HIT-EXACT", "HIT-SEMANTIC", "MISS", "BYPASS"})
 _KNOWN_RATE_LIMIT_REASONS = frozenset({"rpm", "tpm", "both", "budget"})
+_KNOWN_RETRY_REASONS = frozenset({"connect_error", "timeout", "429", "5xx", "unknown"})
+_KNOWN_TIMEOUT_TYPES = frozenset({"connect", "ttft", "idle", "total"})
 _KNOWN_UPSTREAM_ERROR_TYPES = frozenset(
     {
         "upstream_error",
@@ -181,6 +183,24 @@ class GatewayMetrics:
             labelnames=("reason",),
             registry=self.registry,
         )
+        self.retries_total = Counter(
+            "gw_retries_total",
+            "Total upstream retry attempts by sanitized provider and bounded reason.",
+            labelnames=("provider", "reason"),
+            registry=self.registry,
+        )
+        self.timeouts_total = Counter(
+            "gw_timeouts_total",
+            "Total upstream timeouts by timeout phase type (connect, ttft, idle, total).",
+            labelnames=("type",),
+            registry=self.registry,
+        )
+        self.retry_budget_exhausted_total = Counter(
+            "gw_retry_budget_exhausted_total",
+            "Total retryable failures skipped because per-provider retry budget was exhausted.",
+            labelnames=("provider",),
+            registry=self.registry,
+        )
 
     def record_request(
         self,
@@ -262,3 +282,21 @@ class GatewayMetrics:
         bounded_reason = reason if reason in GUARD_REJECTION_REASONS else "unknown"
         with _safe_record("gw_semantic_guard_rejected_total"):
             self.semantic_guard_rejected_total.labels(reason=bounded_reason).inc()
+
+    def record_retry(self, *, provider: str, reason: str) -> None:
+        """Increment Prometheus upstream retry counter by sanitized provider & bounded reason."""
+        bounded_reason = reason if reason in _KNOWN_RETRY_REASONS else "unknown"
+        with _safe_record("gw_retries_total"):
+            self.retries_total.labels(provider=provider, reason=bounded_reason).inc()
+
+    def record_timeout(self, *, timeout_type: str) -> None:
+        """Increment Prometheus timeout counter by bounded timeout phase type."""
+        if timeout_type not in _KNOWN_TIMEOUT_TYPES:
+            return
+        with _safe_record("gw_timeouts_total"):
+            self.timeouts_total.labels(type=timeout_type).inc()
+
+    def record_retry_budget_exhausted(self, *, provider: str) -> None:
+        """Increment Prometheus retry budget exhausted counter for a sanitized provider."""
+        with _safe_record("gw_retry_budget_exhausted_total"):
+            self.retry_budget_exhausted_total.labels(provider=provider).inc()
