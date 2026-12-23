@@ -171,11 +171,11 @@ async def _stream_completion(
     yield "data: [DONE]\n\n"
 
 
-def _parse_error_sequence(raw: str | None, default_status: int) -> list[int | None]:
-    """Parse comma-separated `MOCK_ERROR_SEQUENCE` tokens into HTTP error codes or None (ok)."""
+def _parse_error_sequence(raw: str | None, default_status: int) -> list[int | str | None]:
+    """Parse comma-separated `MOCK_ERROR_SEQUENCE` tokens into HTTP codes, 'hang', or None."""
     if not raw or not raw.strip():
         return []
-    steps: list[int | None] = []
+    steps: list[int | str | None] = []
     for token in raw.split(","):
         cleaned = token.strip().lower()
         if not cleaned:
@@ -184,6 +184,8 @@ def _parse_error_sequence(raw: str | None, default_status: int) -> list[int | No
             steps.append(None)
         elif cleaned == "fail":
             steps.append(default_status)
+        elif cleaned == "hang":
+            steps.append("hang")
         else:
             code = int(cleaned)
             if 400 <= code <= 599:
@@ -216,14 +218,28 @@ def create_app(settings: MockSettings | None = None) -> FastAPI:
         if cfg.latency_ms > 0:
             await asyncio.sleep(cfg.latency_ms / 1000.0)
 
-        seq: list[int | None] = request.app.state.error_sequence
+        seq: list[int | str | None] = request.app.state.error_sequence
         injected_status: int | None = None
+        should_hang = False
         if seq:
             idx = request.app.state.error_sequence_idx
             request.app.state.error_sequence_idx = idx + 1
-            injected_status = seq[idx % len(seq)]
-        elif cfg.error_rate > 0 and (cfg.error_rate >= 1.0 or random.random() < cfg.error_rate):
-            injected_status = cfg.error_status_code
+            step = seq[idx % len(seq)]
+            if step == "hang":
+                should_hang = True
+            elif isinstance(step, int):
+                injected_status = step
+        else:
+            if cfg.hang_seconds > 0:
+                should_hang = True
+            elif cfg.error_rate > 0 and (
+                cfg.error_rate >= 1.0 or random.random() < cfg.error_rate
+            ):
+                injected_status = cfg.error_status_code
+
+        if should_hang:
+            hang_delay = cfg.hang_seconds if cfg.hang_seconds > 0 else 5.0
+            await asyncio.sleep(hang_delay)
 
         if injected_status is not None:
             return JSONResponse(

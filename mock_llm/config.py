@@ -10,6 +10,7 @@ class MockSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="MOCK_", extra="ignore")
 
     latency_ms: float = Field(default=0.0, ge=0.0)
+    hang_seconds: float = Field(default=0.0, ge=0.0)
     token_delay_ms: float = Field(default=0.0, ge=0.0)
     error_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     error_sequence: str | None = None
