@@ -143,6 +143,7 @@ async def test_run_benchmark_executes_against_mock_transport(
             payload: dict[str, Any] = json.loads(request.content.decode("utf-8"))
             if request.url.host == "gateway.test":
                 assert request.headers.get("authorization") == "Bearer gw_live_bench_test_secret"
+                assert request.headers.get("x-gw-cache") == "bypass"
             if payload.get("stream"):
                 sse = (
                     b'data: {"id":"c1","object":"chat.completion.chunk","created":1,'

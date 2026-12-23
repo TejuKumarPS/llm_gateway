@@ -319,12 +319,15 @@ async def _warmup(
     api_key: str,
     concurrency: int,
     warmup_seconds: float,
+    bypass_cache: bool = True,
 ) -> None:
     """Warm up both mock and gateway across non-streaming and streaming workloads."""
     if warmup_seconds <= 0:
         return
 
     gw_headers = {"Authorization": f"Bearer {api_key}"}
+    if bypass_cache:
+        gw_headers["X-GW-Cache"] = "bypass"
     direct_non_stream = {
         "model": "mock-small",
         "messages": _MESSAGES,
@@ -409,6 +412,7 @@ async def run_benchmark(
     run_seconds: float,
     runs: int,
     concurrency: int,
+    bypass_cache: bool = True,
 ) -> dict[str, Any]:
     """Execute warmup + measured runs and return the complete JSON-serializable report."""
     if not api_key and not admin_token:
@@ -439,6 +443,8 @@ async def run_benchmark(
 
         try:
             gw_headers = {"Authorization": f"Bearer {resolved_key}"}
+            if bypass_cache:
+                gw_headers["X-GW-Cache"] = "bypass"
             base_payload = {
                 "messages": _MESSAGES,
                 "temperature": 0.0,
@@ -460,6 +466,7 @@ async def run_benchmark(
                 api_key=resolved_key,
                 concurrency=concurrency,
                 warmup_seconds=warmup_seconds,
+                bypass_cache=bypass_cache,
             )
 
             non_stream_runs: list[ModeComparison] = []
@@ -537,6 +544,7 @@ async def run_benchmark(
             "run_seconds_per_target": run_seconds,
             "runs": runs,
             "concurrency": concurrency,
+            "bypass_cache": bypass_cache,
             "key_source": "admin_endpoint" if created_key_id is not None else "env_api_key",
         },
         "machine_spec": collect_machine_spec(),
@@ -703,6 +711,12 @@ def _parse_args() -> argparse.Namespace:
         default=Path("bench/results/week1_baseline.md"),
     )
     parser.add_argument(
+        "--bypass-cache",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Send 'X-GW-Cache: bypass' on gateway benchmark requests (default: True).",
+    )
+    parser.add_argument(
         "--rerender-from",
         type=Path,
         default=None,
@@ -751,6 +765,7 @@ def main() -> None:
             run_seconds=args.run_seconds,
             runs=args.runs,
             concurrency=args.concurrency,
+            bypass_cache=args.bypass_cache,
         )
     )
 
