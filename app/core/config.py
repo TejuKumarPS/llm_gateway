@@ -96,6 +96,15 @@ class Settings(BaseSettings):
     upstream_retry_budget_window_seconds: float = Field(default=60.0, gt=0.0)
     upstream_retry_budget_min_allowance: int = Field(default=2, ge=0)
 
+    # S19: Circuit breaker
+    circuit_enabled: bool = True
+    circuit_failure_threshold: int = Field(default=5, ge=1)
+    circuit_error_rate_threshold: float = Field(default=0.5, gt=0.0, le=1.0)
+    circuit_window_size: int = Field(default=20, ge=1)
+    circuit_min_samples: int = Field(default=10, ge=1)
+    circuit_open_seconds: float = Field(default=30.0, gt=0.0)
+    circuit_probe_timeout_seconds: float = Field(default=10.0, gt=0.0)
+
     # Config paths
     models_config_path: Path = Path("config/models.yaml")
     pricing_config_path: Path = Path("config/pricing.yaml")

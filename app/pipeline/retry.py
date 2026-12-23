@@ -9,6 +9,7 @@ from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+import anyio
 import httpx
 import structlog
 from fastapi import Request
@@ -248,6 +249,9 @@ async def _sleep_with_disconnect(
         raise ClientDisconnectedError(retries=retries, attempts=attempts)
 
 
+_CIRCUIT_IGNORED_STATUSES = frozenset({400, 413, 422})
+
+
 async def execute_with_retry[T](
     *,
     request: Request,
@@ -257,12 +261,15 @@ async def execute_with_retry[T](
     attempt_fn: Callable[[httpx.Timeout, float], Awaitable[T]],
     is_stream: bool = False,
     emit_total_timeout: bool = True,
+    defer_success_outcome: bool = False,
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     rng: Callable[[], float] = random.random,
     on_retry: Callable[[str], None] | None = None,
     on_timeout: Callable[[str], None] | None = None,
     on_budget_exhausted: Callable[[], None] | None = None,
+    on_attempt_outcome: Callable[[bool], Awaitable[None]] | None = None,
+    on_attempt_ignored: Callable[[], Awaitable[None]] | None = None,
 ) -> RetryOutcome[T]:
     """Execute `attempt_fn` with total deadline, full-jitter retries, and retry budget."""
     budget.record_request(provider_name)
@@ -270,68 +277,110 @@ async def execute_with_retry[T](
     deadline = start + config.total_timeout_seconds
     retries = 0
     attempts = 0
+    outcome_settled = False
 
-    for attempt in range(config.max_retries + 1):
-        if await request.is_disconnected():
-            raise ClientDisconnectedError(retries=retries, attempts=attempts)
+    async def _release_ignored() -> None:
+        if on_attempt_ignored is not None:
+            with anyio.CancelScope(shield=True):
+                await on_attempt_ignored()
 
-        remaining = deadline - clock()
-        if remaining <= 0.0:
-            if emit_total_timeout and on_timeout is not None:
-                on_timeout("total")
-            err = ProviderError(
-                f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
-                provider=provider_name,
-                status_code=504,
-                retryable=False,
-                timeout_kind="total",
-                error_reason="timeout",
-            )
-            raise RetryExecutionError(err, retries=retries, attempts=attempts)
+    async def _record_outcome(is_failure: bool) -> None:
+        nonlocal outcome_settled
+        outcome_settled = True
+        if on_attempt_outcome is not None:
+            with anyio.CancelScope(shield=True):
+                await on_attempt_outcome(is_failure)
 
-        attempt_timeout = build_attempt_timeout(config, remaining, is_stream=is_stream)
-        attempts = attempt + 1
-        try:
-            value = await _run_cancellable_with_disconnect(
-                request,
-                asyncio.wait_for(attempt_fn(attempt_timeout, remaining), timeout=remaining),
-            )
-            return RetryOutcome(
-                value=value,
-                retries=retries,
-                upstream_elapsed_s=max(0.0, clock() - start),
-                attempts=attempts,
-            )
-        except ClientDisconnectedError as exc:
-            raise ClientDisconnectedError(retries=retries, attempts=attempts) from exc
-        except TimeoutError as exc:
-            # Outer asyncio.wait_for expired on the remaining candidate/total deadline.
-            if emit_total_timeout and on_timeout is not None:
-                on_timeout("total")
-            total_err = ProviderError(
-                f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
-                provider=provider_name,
-                status_code=504,
-                retryable=False,
-                timeout_kind="total",
-                error_reason="timeout",
-            )
-            raise RetryExecutionError(total_err, retries=retries, attempts=attempts) from exc
-        except ProviderError as exc:
-            remaining_after = deadline - clock()
-            t_kind = exc.timeout_kind
-            if not is_stream and t_kind == "ttft":
-                # Non-streaming read timeout uses remaining candidate/total deadline.
-                t_kind = "total"
-            if t_kind is not None:
-                effective_kind = (
-                    "total"
-                    if (t_kind == "total" or remaining_after <= 0.0)
-                    else t_kind
+    try:
+        for attempt in range(config.max_retries + 1):
+            if await request.is_disconnected():
+                await _release_ignored()
+                raise ClientDisconnectedError(retries=retries, attempts=attempts)
+
+            remaining = deadline - clock()
+            if remaining <= 0.0:
+                await _release_ignored()
+                if emit_total_timeout and on_timeout is not None:
+                    on_timeout("total")
+                err = ProviderError(
+                    f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
+                    provider=provider_name,
+                    status_code=504,
+                    retryable=False,
+                    timeout_kind="total",
+                    error_reason="timeout",
                 )
-                if (effective_kind != "total" or emit_total_timeout) and on_timeout is not None:
-                    on_timeout(effective_kind)
-                if effective_kind == "total":
+                raise RetryExecutionError(err, retries=retries, attempts=attempts)
+
+            attempt_timeout = build_attempt_timeout(config, remaining, is_stream=is_stream)
+            attempts = attempt + 1
+            outcome_settled = False
+            try:
+                value = await _run_cancellable_with_disconnect(
+                    request,
+                    asyncio.wait_for(attempt_fn(attempt_timeout, remaining), timeout=remaining),
+                )
+                outcome_settled = True
+                if not defer_success_outcome:
+                    await _record_outcome(False)
+                return RetryOutcome(
+                    value=value,
+                    retries=retries,
+                    upstream_elapsed_s=max(0.0, clock() - start),
+                    attempts=attempts,
+                )
+            except ClientDisconnectedError as exc:
+                await _release_ignored()
+                raise ClientDisconnectedError(retries=retries, attempts=attempts) from exc
+            except TimeoutError as exc:
+                await _record_outcome(True)
+                # Outer asyncio.wait_for expired on the remaining candidate/total deadline.
+                if emit_total_timeout and on_timeout is not None:
+                    on_timeout("total")
+                total_err = ProviderError(
+                    f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
+                    provider=provider_name,
+                    status_code=504,
+                    retryable=False,
+                    timeout_kind="total",
+                    error_reason="timeout",
+                )
+                raise RetryExecutionError(total_err, retries=retries, attempts=attempts) from exc
+            except ProviderError as exc:
+                if exc.status_code in _CIRCUIT_IGNORED_STATUSES:
+                    outcome_settled = True
+                    await _release_ignored()
+                else:
+                    await _record_outcome(True)
+
+                remaining_after = deadline - clock()
+                t_kind = exc.timeout_kind
+                if not is_stream and t_kind == "ttft":
+                    # Non-streaming read timeout uses remaining candidate/total deadline.
+                    t_kind = "total"
+                if t_kind is not None:
+                    effective_kind = (
+                        "total"
+                        if (t_kind == "total" or remaining_after <= 0.0)
+                        else t_kind
+                    )
+                    if (effective_kind != "total" or emit_total_timeout) and on_timeout is not None:
+                        on_timeout(effective_kind)
+                    if effective_kind == "total":
+                        deadline_err = ProviderError(
+                            f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
+                            provider=provider_name,
+                            status_code=504,
+                            retryable=False,
+                            timeout_kind="total",
+                            error_reason="timeout",
+                        )
+                        raise RetryExecutionError(
+                            deadline_err, retries=retries, attempts=attempts
+                        ) from exc
+                elif exc.retryable and remaining_after <= 0.0:
+                    if emit_total_timeout and on_timeout is not None:
+                        on_timeout("total")
                     deadline_err = ProviderError(
                         f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
                         provider=provider_name,
@@ -343,85 +392,75 @@ async def execute_with_retry[T](
                     raise RetryExecutionError(
                         deadline_err, retries=retries, attempts=attempts
                     ) from exc
-            elif exc.retryable and remaining_after <= 0.0:
-                if emit_total_timeout and on_timeout is not None:
-                    on_timeout("total")
-                deadline_err = ProviderError(
-                    f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
+
+                if not exc.retryable or attempt >= config.max_retries:
+                    raise RetryExecutionError(exc, retries=retries, attempts=attempts) from exc
+
+                if not budget.try_consume_retry(provider_name):
+                    if on_budget_exhausted is not None:
+                        on_budget_exhausted()
+                    logger.warning(
+                        "upstream_retry_budget_exhausted",
+                        provider=provider_name,
+                        attempt=attempt + 1,
+                    )
+                    raise RetryExecutionError(exc, retries=retries, attempts=attempts) from exc
+
+                delay = compute_backoff_delay(
+                    config=config,
+                    retry_index=retries,
+                    exc=exc,
+                    remaining_deadline=remaining_after,
+                    rng=rng,
+                )
+                if delay is None:
+                    if emit_total_timeout and on_timeout is not None:
+                        on_timeout("total")
+                    deadline_err = ProviderError(
+                        f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
+                        provider=provider_name,
+                        status_code=504,
+                        retryable=False,
+                        timeout_kind="total",
+                        error_reason="timeout",
+                    )
+                    raise RetryExecutionError(
+                        deadline_err, retries=retries, attempts=attempts
+                    ) from exc
+
+                retries += 1
+                reason = classify_retry_reason(exc)
+                if on_retry is not None:
+                    on_retry(reason)
+                logger.info(
+                    "upstream_retry_scheduled",
                     provider=provider_name,
-                    status_code=504,
-                    retryable=False,
-                    timeout_kind="total",
-                    error_reason="timeout",
+                    retry_attempt=retries,
+                    reason=reason,
+                    delay_seconds=round(delay, 4),
                 )
-                raise RetryExecutionError(
-                    deadline_err, retries=retries, attempts=attempts
-                ) from exc
+                if delay > 0.0:
+                    await _sleep_with_disconnect(
+                        request, delay, sleep_fn, retries=retries, attempts=attempts
+                    )
 
-            if not exc.retryable or attempt >= config.max_retries:
-                raise RetryExecutionError(exc, retries=retries, attempts=attempts) from exc
-
-            if not budget.try_consume_retry(provider_name):
-                if on_budget_exhausted is not None:
-                    on_budget_exhausted()
-                logger.warning(
-                    "upstream_retry_budget_exhausted",
-                    provider=provider_name,
-                    attempt=attempt + 1,
-                )
-                raise RetryExecutionError(exc, retries=retries, attempts=attempts) from exc
-
-            delay = compute_backoff_delay(
-                config=config,
-                retry_index=retries,
-                exc=exc,
-                remaining_deadline=remaining_after,
-                rng=rng,
-            )
-            if delay is None:
-                if emit_total_timeout and on_timeout is not None:
-                    on_timeout("total")
-                deadline_err = ProviderError(
-                    f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
-                    provider=provider_name,
-                    status_code=504,
-                    retryable=False,
-                    timeout_kind="total",
-                    error_reason="timeout",
-                )
-                raise RetryExecutionError(
-                    deadline_err, retries=retries, attempts=attempts
-                ) from exc
-
-            retries += 1
-            reason = classify_retry_reason(exc)
-            if on_retry is not None:
-                on_retry(reason)
-            logger.info(
-                "upstream_retry_scheduled",
-                provider=provider_name,
-                retry_attempt=retries,
-                reason=reason,
-                delay_seconds=round(delay, 4),
-            )
-            if delay > 0.0:
-                await _sleep_with_disconnect(
-                    request, delay, sleep_fn, retries=retries, attempts=attempts
-                )
-
-            if deadline - clock() <= 0.0:
-                if emit_total_timeout and on_timeout is not None:
-                    on_timeout("total")
-                deadline_err = ProviderError(
-                    f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
-                    provider=provider_name,
-                    status_code=504,
-                    retryable=False,
-                    timeout_kind="total",
-                    error_reason="timeout",
-                )
-                raise RetryExecutionError(
-                    deadline_err, retries=retries, attempts=attempts
-                ) from exc
+                if deadline - clock() <= 0.0:
+                    if emit_total_timeout and on_timeout is not None:
+                        on_timeout("total")
+                    deadline_err = ProviderError(
+                        f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
+                        provider=provider_name,
+                        status_code=504,
+                        retryable=False,
+                        timeout_kind="total",
+                        error_reason="timeout",
+                    )
+                    raise RetryExecutionError(
+                        deadline_err, retries=retries, attempts=attempts
+                    ) from exc
+    except asyncio.CancelledError:
+        if not outcome_settled:
+            await _release_ignored()
+        raise
 
     raise AssertionError("Unreachable retry loop termination")

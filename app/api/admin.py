@@ -15,9 +15,11 @@ from app.core.auth import (
     invalidate_auth_cache,
     require_admin_token,
 )
+from app.core.config import ModelsConfig
 from app.core.errors import BadRequestError, GatewayError
 from app.db.models import APIKey, RequestLog
 from app.db.session import get_db_session
+from app.pipeline.circuit_breaker import CircuitBreaker, configured_candidates
 
 router = APIRouter(
     prefix="/admin",
@@ -358,3 +360,100 @@ async def get_usage(
 
     totals = _build_aggregate(tot_req, tot_prompt, tot_comp, tot_cost, tot_hits)
     return UsageReportResponse(totals=totals, by_key=by_key, by_model=by_model)
+
+
+class CircuitStatusResponse(BaseModel):
+    """Circuit breaker status for a configured `(provider, model)` candidate."""
+
+    provider: str
+    model: str
+    state: str
+    open_until: str | None
+    consecutive_failures: int
+    error_rate: float
+
+
+class CircuitsListResponse(BaseModel):
+    """All configured candidate circuits and their current state."""
+
+    enabled: bool
+    circuits: list[CircuitStatusResponse]
+
+
+@router.get("/circuits", response_model=CircuitsListResponse)
+async def list_circuits(request: Request) -> CircuitsListResponse:
+    """Return circuit breaker state for every configured candidate."""
+    models_config: ModelsConfig = request.app.state.models_config
+    breaker: CircuitBreaker | None = getattr(request.app.state, "circuit_breaker", None)
+    if breaker is None:
+        return CircuitsListResponse(
+            enabled=False,
+            circuits=[
+                CircuitStatusResponse(
+                    provider=c.provider,
+                    model=c.model,
+                    state="closed",
+                    open_until=None,
+                    consecutive_failures=0,
+                    error_rate=0.0,
+                )
+                for c in configured_candidates(models_config)
+            ],
+        )
+
+    statuses = await breaker.list_statuses(models_config)
+    return CircuitsListResponse(
+        enabled=breaker.enabled,
+        circuits=[
+            CircuitStatusResponse(
+                provider=s.provider,
+                model=s.model,
+                state=s.state,
+                open_until=s.open_until,
+                consecutive_failures=s.consecutive_failures,
+                error_rate=s.error_rate,
+            )
+            for s in statuses
+        ],
+    )
+
+
+@router.post("/circuits/{provider}/{model:path}/reset", response_model=CircuitStatusResponse)
+async def reset_circuit(provider: str, model: str, request: Request) -> CircuitStatusResponse:
+    """Force a configured `(provider, model)` circuit closed."""
+    models_config: ModelsConfig = request.app.state.models_config
+    known = {(c.provider, c.model) for c in configured_candidates(models_config)}
+    if (provider, model) not in known:
+        raise GatewayError(
+            "Configured circuit not found",
+            status_code=404,
+            error_type="invalid_request_error",
+            code="not_found",
+        )
+
+    breaker: CircuitBreaker | None = getattr(request.app.state, "circuit_breaker", None)
+    if breaker is not None:
+        await breaker.reset_circuit(provider, model)
+        target = next(
+            c
+            for c in configured_candidates(models_config)
+            if (c.provider, c.model) == (provider, model)
+        )
+        status = await breaker.get_status(target)
+        return CircuitStatusResponse(
+            provider=status.provider,
+            model=status.model,
+            state=status.state,
+            open_until=status.open_until,
+            consecutive_failures=status.consecutive_failures,
+            error_rate=status.error_rate,
+        )
+
+    return CircuitStatusResponse(
+        provider=provider,
+        model=model,
+        state="closed",
+        open_until=None,
+        consecutive_failures=0,
+        error_rate=0.0,
+    )

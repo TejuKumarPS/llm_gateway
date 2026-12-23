@@ -38,6 +38,7 @@ from app.pipeline.cache import (
     evaluate_request_eligibility,
     replay_cached_sse,
 )
+from app.pipeline.circuit_breaker import CircuitBreaker
 from app.pipeline.fallback import (
     FallbackExecutionError,
     execute_with_fallback,
@@ -543,8 +544,14 @@ async def chat_completions(
         cache_status = "MISS"
 
     fallback_disabled = request.headers.get("x-gw-fallback", "").strip().lower() == "off"
-    skip_candidate_fn: Callable[[CandidateConfig], bool] = getattr(
+    skip_candidate_fn: Callable[[CandidateConfig], bool | Awaitable[bool]] = getattr(
         request.app.state, "should_skip_candidate", default_should_skip_candidate
+    )
+    breaker: CircuitBreaker | None = getattr(request.app.state, "circuit_breaker", None)
+    active_breaker: CircuitBreaker | None = (
+        breaker
+        if (breaker is not None and skip_candidate_fn == breaker.should_skip_candidate)
+        else None
     )
 
     def _build_candidate_provider(cand: CandidateConfig) -> BaseProvider:
@@ -728,6 +735,54 @@ async def chat_completions(
         )
         return mapped
 
+    def _handle_all_circuits_open(
+        *,
+        fb_exc: FallbackExecutionError,
+        stream_flag: bool,
+        overhead_s: float,
+    ) -> ServiceUnavailableError:
+        elapsed_s = time.perf_counter() - req_start
+        retry_after = max(1, fb_exc.min_retry_after_seconds)
+        if metrics is not None:
+            metrics.record_request(
+                status=503,
+                cache=cache_status,
+                provider="none",
+                model=safe_model,
+                duration_seconds=elapsed_s,
+                overhead_seconds=overhead_s,
+            )
+        _enqueue_request_log(
+            log_writer,
+            request=request,
+            api_key=api_key,
+            requested_model=payload.model,
+            resolved_provider=None,
+            resolved_model=None,
+            route_reason=route_reason,
+            cache_status=cache_status,
+            status_code=503,
+            stream=stream_flag,
+            prompt_tokens=0,
+            completion_tokens=0,
+            tokens_estimated=False,
+            cost_usd=Decimal("0"),
+            latency_ms=elapsed_s * 1000.0,
+            retries=0,
+            fallback_used=False,
+            attempted_candidates=0,
+            error_type="circuit_open",
+        )
+        return ServiceUnavailableError(
+            "All upstream providers unavailable",
+            code="circuit_open",
+            headers={
+                "Retry-After": str(retry_after),
+                "X-GW-Cache": cache_status,
+                **rl_result.headers(),
+            },
+        )
+
     if payload.stream:
         pre_stream_overhead_s = time.perf_counter() - req_start
 
@@ -763,6 +818,7 @@ async def chat_completions(
                 attempt_fn=_stream_attempt,
                 is_stream=True,
                 skip_candidate_fn=skip_candidate_fn,
+                circuit_breaker=active_breaker,
                 clock=retry_clock,
                 sleep_fn=retry_sleep,
                 rng=retry_rng,
@@ -786,8 +842,10 @@ async def chat_completions(
         except FallbackExecutionError as fb_exc:
             await _refund_reserved(0)
             if fb_exc.all_skipped:
-                raise ServiceUnavailableError(
-                    "All upstream providers unavailable", code="circuit_open"
+                raise _handle_all_circuits_open(
+                    fb_exc=fb_exc,
+                    stream_flag=True,
+                    overhead_s=pre_stream_overhead_s,
                 ) from fb_exc
             mapped = _record_upstream_failure(
                 exc=fb_exc.error,
@@ -809,6 +867,7 @@ async def chat_completions(
         stream_attempted_cands = stream_fb.attempted_candidates
         stream_fallback_used = stream_fb.fallback_used
         stream_deadline = stream_fb.total_deadline
+        winning_probe_token = stream_fb.circuit_probe_token
         gateway_headers = {
             "X-GW-Provider": winning_cand.provider,
             "X-GW-Model": winning_cand.model,
@@ -818,6 +877,8 @@ async def chat_completions(
 
         if await request.is_disconnected():
             await opened_stream.upstream.aclose()
+            if active_breaker is not None and winning_probe_token:
+                await active_breaker.release_probe(winning_cand, winning_probe_token)
             return await _record_disconnect(
                 stream_flag=True,
                 overhead_s=pre_stream_overhead_s,
@@ -828,6 +889,27 @@ async def chat_completions(
             )
 
         async def _on_stream_complete(outcome: StreamOutcome) -> None:
+            if active_breaker is not None:
+                if outcome.stream_error is not None:
+                    with anyio.CancelScope(shield=True):
+                        await active_breaker.record_attempt_result(
+                            winning_cand,
+                            is_failure=True,
+                            probe_token=winning_probe_token,
+                        )
+                elif outcome.cancelled:
+                    if winning_probe_token:
+                        with anyio.CancelScope(shield=True):
+                            await active_breaker.release_probe(
+                                winning_cand, winning_probe_token
+                            )
+                else:
+                    with anyio.CancelScope(shield=True):
+                        await active_breaker.record_attempt_result(
+                            winning_cand,
+                            is_failure=False,
+                            probe_token=winning_probe_token,
+                        )
             usage = outcome.usage
             await _refund_reserved(usage.total_tokens)
             allow_cache_write = eligibility.eligible and (
@@ -947,6 +1029,7 @@ async def chat_completions(
             provider_builder=_build_candidate_provider,
             attempt_fn=_non_stream_attempt,
             skip_candidate_fn=skip_candidate_fn,
+            circuit_breaker=active_breaker,
             clock=retry_clock,
             sleep_fn=retry_sleep,
             rng=retry_rng,
@@ -970,8 +1053,10 @@ async def chat_completions(
     except FallbackExecutionError as fb_exc:
         await _refund_reserved(0)
         if fb_exc.all_skipped:
-            raise ServiceUnavailableError(
-                "All upstream providers unavailable", code="circuit_open"
+            raise _handle_all_circuits_open(
+                fb_exc=fb_exc,
+                stream_flag=False,
+                overhead_s=max(0.0, pre_upstream_elapsed_s),
             ) from fb_exc
         mapped = _record_upstream_failure(
             exc=fb_exc.error,

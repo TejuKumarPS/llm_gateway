@@ -34,7 +34,7 @@ from app.db.log_writer import DroppedLogsCounter, RequestLogWriter, _MonotonicCo
 from app.db.session import create_db_engine_and_sessionmaker
 from app.metrics import GatewayMetrics
 from app.pipeline.cache import ExactCache
-from app.pipeline.fallback import should_skip_candidate as default_should_skip_candidate
+from app.pipeline.circuit_breaker import CircuitBreaker, configured_candidates
 from app.pipeline.ratelimit import FailOpenCounter, RPMRateLimiter
 from app.pipeline.retry import ProviderRetryBudget
 from app.pipeline.semantic_cache import (
@@ -61,7 +61,8 @@ def create_app(
     retry_sleep: Callable[[float], Awaitable[None]] | None = None,
     retry_rng: Callable[[], float] | None = None,
     db_backoff: DatabaseBackoff | None = None,
-    should_skip_candidate: Callable[[CandidateConfig], bool] | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
+    should_skip_candidate: Callable[[CandidateConfig], bool | Awaitable[bool]] | None = None,
 ) -> FastAPI:
     """Build and return the configured FastAPI application."""
     resolved_settings = settings or Settings()
@@ -132,6 +133,11 @@ def create_app(
             )
         )
         application.state.redis_client = r_client
+        resolved_breaker.redis_client = r_client
+        for cand in configured_candidates(resolved_models):
+            resolved_metrics.record_circuit_state(
+                provider=cand.provider, model=cand.model, state="closed"
+            )
 
         writer = (
             log_writer
@@ -209,8 +215,22 @@ def create_app(
         min_allowance=resolved_settings.upstream_retry_budget_min_allowance,
         clock=resolved_retry_clock,
     )
+    resolved_breaker = circuit_breaker or CircuitBreaker(
+        enabled=resolved_settings.circuit_enabled,
+        failure_threshold=resolved_settings.circuit_failure_threshold,
+        error_rate_threshold=resolved_settings.circuit_error_rate_threshold,
+        window_size=resolved_settings.circuit_window_size,
+        min_samples=resolved_settings.circuit_min_samples,
+        open_seconds=resolved_settings.circuit_open_seconds,
+        probe_timeout_seconds=resolved_settings.circuit_probe_timeout_seconds,
+        window_attempt_timeout_seconds=resolved_settings.upstream_candidate_timeout_seconds,
+        redis_client=redis_client,
+        redis_backoff=redis_backoff,
+        metrics=resolved_metrics,
+    )
+    application.state.circuit_breaker = resolved_breaker
     application.state.should_skip_candidate = (
-        should_skip_candidate or default_should_skip_candidate
+        should_skip_candidate or resolved_breaker.should_skip_candidate
     )
     if semantic_cache is not None:
         resolved_semantic_cache = semantic_cache

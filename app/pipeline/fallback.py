@@ -1,6 +1,8 @@
 """Ordered provider fallback chains, bounded total attempts, and S19 breaker hook."""
 
 import asyncio
+import inspect
+import math
 import random
 import time
 from collections.abc import Awaitable, Callable
@@ -12,6 +14,7 @@ from fastapi import Request
 
 from app.core.config import CandidateConfig, Settings
 from app.core.errors import UpstreamError
+from app.pipeline.circuit_breaker import CircuitAcquireDecision, CircuitBreaker
 from app.pipeline.retry import (
     ClientDisconnectedError,
     ProviderRetryBudget,
@@ -78,6 +81,7 @@ class FallbackOutcome[T]:
     attempts: int
     upstream_elapsed_s: float
     total_deadline: float
+    circuit_probe_token: str = ""
 
 
 class FallbackExecutionError(Exception):
@@ -93,6 +97,7 @@ class FallbackExecutionError(Exception):
         retries: int,
         attempts: int,
         all_skipped: bool = False,
+        min_retry_after_seconds: int = 1,
     ) -> None:
         super().__init__(error.message)
         self.error = error
@@ -102,6 +107,7 @@ class FallbackExecutionError(Exception):
         self.retries = retries
         self.attempts = attempts
         self.all_skipped = all_skipped
+        self.min_retry_after_seconds = max(1, min_retry_after_seconds)
 
 
 async def execute_with_fallback[T](
@@ -115,7 +121,8 @@ async def execute_with_fallback[T](
     provider_builder: Callable[[CandidateConfig], BaseProvider],
     attempt_fn: Callable[[CandidateConfig, BaseProvider, httpx.Timeout, float], Awaitable[T]],
     is_stream: bool = False,
-    skip_candidate_fn: Callable[[CandidateConfig], bool] | None = None,
+    skip_candidate_fn: Callable[[CandidateConfig], bool | Awaitable[bool]] | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     rng: Callable[[], float] = random.random,
@@ -139,15 +146,43 @@ async def execute_with_fallback[T](
     last_error: ProviderError | None = None
     last_candidate: CandidateConfig | None = None
     all_skipped = True
+    min_open_remaining_s: float | None = None
 
-    def _next_eligible(start_idx: int) -> CandidateConfig | None:
+    async def _call_custom_skip(cand: CandidateConfig) -> bool:
+        res = skip_hook(cand)
+        if inspect.isawaitable(res):
+            return bool(await res)
+        return bool(res)
+
+    async def _peek_skip(cand: CandidateConfig) -> bool:
+        if circuit_breaker is not None:
+            return await circuit_breaker.peek_will_skip(cand)
+        return await _call_custom_skip(cand)
+
+    async def _acquire_candidate(cand: CandidateConfig) -> CircuitAcquireDecision:
+        if circuit_breaker is not None:
+            return await circuit_breaker.acquire_candidate(cand)
+        skipped = await _call_custom_skip(cand)
+        return CircuitAcquireDecision(skip=skipped, state="open" if skipped else "closed")
+
+    async def _next_eligible(start_idx: int) -> CandidateConfig | None:
         for cand in active_chain[start_idx + 1 :]:
-            if not skip_hook(cand):
+            if not await _peek_skip(cand):
                 return cand
         return None
 
     for idx, candidate in enumerate(active_chain):
-        if skip_hook(candidate):
+        decision = await _acquire_candidate(candidate)
+        if decision.skip:
+            if decision.remaining_open_seconds > 0.0 and (
+                min_open_remaining_s is None
+                or decision.remaining_open_seconds < min_open_remaining_s
+            ):
+                min_open_remaining_s = decision.remaining_open_seconds
+            if on_fallback is not None:
+                next_cand = await _next_eligible(idx)
+                if next_cand is not None:
+                    on_fallback(candidate.provider, next_cand.provider, "circuit_open")
             continue
         all_skipped = False
 
@@ -157,6 +192,8 @@ async def execute_with_fallback[T](
 
         total_remaining = total_deadline - clock()
         if total_remaining <= 0.0:
+            if decision.is_probe and circuit_breaker is not None:
+                await circuit_breaker.release_probe(candidate, decision.probe_token)
             if on_timeout is not None:
                 on_timeout("total")
             deadline_err = ProviderError(
@@ -179,6 +216,10 @@ async def execute_with_fallback[T](
         try:
             provider = provider_builder(candidate)
         except UpstreamError as cfg_exc:
+            if circuit_breaker is not None:
+                await circuit_breaker.record_attempt_result(
+                    candidate, is_failure=True, probe_token=decision.probe_token
+                )
             attempted_candidates += 1
             cfg_err = ProviderError(
                 cfg_exc.message,
@@ -189,7 +230,7 @@ async def execute_with_fallback[T](
             )
             last_error = cfg_err
             last_candidate = candidate
-            next_cand = _next_eligible(idx)
+            next_cand = await _next_eligible(idx)
             if next_cand is not None and total_attempts < max_total_attempts:
                 reason = classify_fallback_reason(cfg_err)
                 if on_fallback is not None:
@@ -205,11 +246,15 @@ async def execute_with_fallback[T](
 
         cand_budget_s = min(candidate_timeout, total_remaining)
         emit_total_timeout = cand_budget_s >= total_remaining
-        remaining_candidates_after = sum(
-            1 for cand in active_chain[idx + 1 :] if not skip_hook(cand)
-        )
+        remaining_candidates_after = 0
+        for cand in active_chain[idx + 1 :]:
+            if not await _peek_skip(cand):
+                remaining_candidates_after += 1
         attempts_budget_for_cand = max(1, attempts_left - remaining_candidates_after)
-        cand_max_retries = min(retry_cfg.max_retries, attempts_budget_for_cand - 1)
+        if decision.is_probe:
+            cand_max_retries = 0
+        else:
+            cand_max_retries = min(retry_cfg.max_retries, attempts_budget_for_cand - 1)
         cand_cfg = RetryConfig(
             connect_timeout_seconds=retry_cfg.connect_timeout_seconds,
             ttft_timeout_seconds=retry_cfg.ttft_timeout_seconds,
@@ -230,6 +275,25 @@ async def execute_with_fallback[T](
         ) -> T:
             return await attempt_fn(_cand, _prov, attempt_timeout, attempt_remaining)
 
+        async def _on_attempt_outcome(
+            is_failure: bool,
+            *,
+            _cand: CandidateConfig = candidate,
+            _token: str = decision.probe_token,
+        ) -> None:
+            if circuit_breaker is not None:
+                await circuit_breaker.record_attempt_result(
+                    _cand, is_failure=is_failure, probe_token=_token
+                )
+
+        async def _on_attempt_ignored(
+            *,
+            _cand: CandidateConfig = candidate,
+            _token: str = decision.probe_token,
+        ) -> None:
+            if circuit_breaker is not None and _token:
+                await circuit_breaker.release_probe(_cand, _token)
+
         try:
             outcome = await execute_with_retry(
                 request=request,
@@ -239,6 +303,7 @@ async def execute_with_fallback[T](
                 attempt_fn=_candidate_attempt,
                 is_stream=is_stream,
                 emit_total_timeout=emit_total_timeout,
+                defer_success_outcome=is_stream,
                 clock=clock,
                 sleep_fn=sleep_fn,
                 rng=rng,
@@ -253,6 +318,8 @@ async def execute_with_fallback[T](
                     if on_budget_exhausted is not None
                     else None
                 ),
+                on_attempt_outcome=_on_attempt_outcome if circuit_breaker is not None else None,
+                on_attempt_ignored=_on_attempt_ignored if circuit_breaker is not None else None,
             )
         except ClientDisconnectedError as disc:
             raise ClientDisconnectedError(
@@ -291,7 +358,7 @@ async def execute_with_fallback[T](
             if not should_fallback_on_error(r_exc.error):
                 break
 
-            next_cand = _next_eligible(idx)
+            next_cand = await _next_eligible(idx)
             if next_cand is not None and total_attempts < max_total_attempts:
                 reason = classify_fallback_reason(r_exc.error)
                 if on_fallback is not None:
@@ -318,9 +385,15 @@ async def execute_with_fallback[T](
             attempts=total_attempts,
             upstream_elapsed_s=max(0.0, clock() - chain_start),
             total_deadline=total_deadline,
+            circuit_probe_token=decision.probe_token,
         )
 
     if last_error is None:
+        min_retry_after = (
+            max(1, math.ceil(min_open_remaining_s))
+            if min_open_remaining_s is not None
+            else 1
+        )
         fallback_err = ProviderError(
             "All upstream providers failed",
             provider=active_chain[-1].provider if active_chain else "none",
@@ -336,6 +409,7 @@ async def execute_with_fallback[T](
             retries=total_retries,
             attempts=total_attempts,
             all_skipped=all_skipped,
+            min_retry_after_seconds=min_retry_after,
         )
 
     if last_error.status_code == 504 and (total_deadline - clock()) > 0.0:

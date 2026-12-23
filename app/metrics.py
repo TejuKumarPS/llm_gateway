@@ -50,11 +50,25 @@ _KNOWN_CACHE_STATUSES = frozenset({"HIT-EXACT", "HIT-SEMANTIC", "MISS", "BYPASS"
 _KNOWN_RATE_LIMIT_REASONS = frozenset({"rpm", "tpm", "both", "budget"})
 _KNOWN_RETRY_REASONS = frozenset({"connect_error", "timeout", "429", "5xx", "unknown"})
 _KNOWN_FALLBACK_REASONS = frozenset(
-    {"connect_error", "timeout", "429", "5xx", "401", "403", "404", "config_error", "unknown"}
+    {
+        "connect_error",
+        "timeout",
+        "429",
+        "5xx",
+        "401",
+        "403",
+        "404",
+        "config_error",
+        "circuit_open",
+        "unknown",
+    }
 )
 _KNOWN_TIMEOUT_TYPES = frozenset({"connect", "ttft", "idle", "total"})
 _KNOWN_DB_COMPONENTS = frozenset({"auth", "admin", "readyz"})
 _KNOWN_DB_ERROR_REASONS = frozenset({"timeout", "connect_error", "unavailable"})
+_KNOWN_CIRCUIT_STATES = frozenset({"closed", "half_open", "open"})
+_CIRCUIT_STATE_CODE: dict[str, int] = {"closed": 0, "half_open": 1, "open": 2}
+_KNOWN_CIRCUIT_PROBE_RESULTS = frozenset({"success", "failure"})
 _KNOWN_UPSTREAM_ERROR_TYPES = frozenset(
     {
         "upstream_error",
@@ -155,8 +169,31 @@ class GatewayMetrics:
         )
         self.circuit_state = Gauge(
             "gw_circuit_state",
-            "Circuit breaker state per (provider, model): 0=closed, 1=open, 2=half-open.",
+            "Circuit breaker state per (provider, model): 0=closed, 1=half_open, 2=open.",
             labelnames=("provider", "model"),
+            registry=self.registry,
+        )
+        self.circuit_transitions_total = Counter(
+            "gw_circuit_transitions_total",
+            "Total circuit breaker state transitions per (provider, model).",
+            labelnames=("provider", "model", "from_state", "to_state"),
+            registry=self.registry,
+        )
+        self.circuit_skipped_total = Counter(
+            "gw_circuit_skipped_total",
+            "Total candidate requests skipped because circuit was open or probe active.",
+            labelnames=("provider", "model"),
+            registry=self.registry,
+        )
+        self.circuit_probe_total = Counter(
+            "gw_circuit_probe_total",
+            "Total half-open circuit breaker probes completed by result.",
+            labelnames=("provider", "model", "result"),
+            registry=self.registry,
+        )
+        self.circuit_redis_errors_total = Counter(
+            "gw_circuit_redis_errors_total",
+            "Total Redis errors encountered by the circuit breaker while failing open.",
             registry=self.registry,
         )
         self.upstream_errors_total = Counter(
@@ -365,3 +402,44 @@ class GatewayMetrics:
         bounded_component = component if component in _KNOWN_DB_COMPONENTS else "unknown"
         with _safe_record("gw_db_backoff_skipped_total"):
             self.db_backoff_skipped_total.labels(component=bounded_component).inc()
+
+    def record_circuit_state(self, *, provider: str, model: str, state: str) -> None:
+        """Set observed circuit state gauge (0=closed, 1=half_open, 2=open)."""
+        code = _CIRCUIT_STATE_CODE.get(state)
+        if code is None:
+            return
+        with _safe_record("gw_circuit_state"):
+            self.circuit_state.labels(provider=provider, model=model).set(code)
+
+    def record_circuit_transition(
+        self, *, provider: str, model: str, from_state: str, to_state: str
+    ) -> None:
+        """Increment circuit breaker state transition counter with bounded state labels."""
+        if from_state not in _KNOWN_CIRCUIT_STATES or to_state not in _KNOWN_CIRCUIT_STATES:
+            return
+        with _safe_record("gw_circuit_transitions_total"):
+            self.circuit_transitions_total.labels(
+                provider=provider,
+                model=model,
+                from_state=from_state,
+                to_state=to_state,
+            ).inc()
+
+    def record_circuit_skipped(self, *, provider: str, model: str) -> None:
+        """Increment counter for candidate skips due to an open circuit or active probe."""
+        with _safe_record("gw_circuit_skipped_total"):
+            self.circuit_skipped_total.labels(provider=provider, model=model).inc()
+
+    def record_circuit_probe(self, *, provider: str, model: str, result: str) -> None:
+        """Increment half-open probe outcome counter with bounded result label."""
+        bounded_result = result if result in _KNOWN_CIRCUIT_PROBE_RESULTS else "failure"
+        with _safe_record("gw_circuit_probe_total"):
+            self.circuit_probe_total.labels(
+                provider=provider, model=model, result=bounded_result
+            ).inc()
+
+    def inc_circuit_redis_error(self, amount: int = 1) -> None:
+        """Increment circuit breaker Redis error counter."""
+        if amount > 0:
+            with _safe_record("gw_circuit_redis_errors_total"):
+                self.circuit_redis_errors_total.inc(amount)
