@@ -1,17 +1,28 @@
-"""Shared pytest fixtures, including isolated real-Redis test DB (db 15) setup/teardown."""
+"""Shared pytest fixtures: isolated Redis (db 15) and isolated Postgres (`TEST_DATABASE_URL`)."""
 
+import asyncio
 import contextlib
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from redis import Redis as SyncRedis
 from redis.asyncio import Redis
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 DEFAULT_TEST_REDIS_URL = "redis://localhost:6379/15"
 ALLOWED_TEST_REDIS_HOSTS = frozenset({"localhost", "127.0.0.1", "redis"})
+DEFAULT_TEST_DATABASE_URL = "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway_test"
+DEFAULT_DEV_DATABASE_URL = "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway"
+ALLOWED_TEST_PG_HOSTS = frozenset({"localhost", "127.0.0.1", "postgres"})
+FORBIDDEN_TEST_PG_DBS = frozenset({"llm_gateway", "postgres"})
+_PG_DB_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PRODUCTION_SEMANTIC_INDEX_NAMES = frozenset({"idx:gw_sem_cache"})
 PRODUCTION_SEMANTIC_KEY_PREFIXES = frozenset({"gw:cache:sem:"})
 TEST_SEMANTIC_INDEX_PREFIX = "idx:gw_sem_test_"
@@ -23,8 +34,57 @@ class UnsafeTestRedisURLError(ValueError):
     """Raised when `TEST_REDIS_URL` is unsafe to flush with `FLUSHDB`."""
 
 
+class UnsafeTestDatabaseURLError(ValueError):
+    """Raised when `TEST_DATABASE_URL` matches `DATABASE_URL` or targets a non-test DB."""
+
+
 class UnsafeTestSearchIndexError(ValueError):
     """Raised when `FT.DROPINDEX DD` targets a production or non-test index/prefix."""
+
+
+def get_test_database_url() -> str:
+    """Return the dedicated Postgres URL for tests (`TEST_DATABASE_URL`)."""
+    return os.environ.get("TEST_DATABASE_URL", DEFAULT_TEST_DATABASE_URL)
+
+
+def validate_test_database_url(
+    test_db_url: str,
+    *,
+    database_url: str | None = None,
+) -> tuple[str, str]:
+    """Refuse if `TEST_DATABASE_URL` equals `DATABASE_URL` or points to a non-test DB."""
+    if not test_db_url or not test_db_url.strip():
+        raise UnsafeTestDatabaseURLError("TEST_DATABASE_URL must not be empty.")
+    dev_url = database_url if database_url is not None else os.environ.get("DATABASE_URL")
+    if dev_url and test_db_url.strip() == dev_url.strip():
+        raise UnsafeTestDatabaseURLError(
+            f"Refusing to run Postgres integration tests: TEST_DATABASE_URL ({test_db_url!r}) "
+            f"equals DATABASE_URL ({dev_url!r}). Use a dedicated test DB such as /llm_gateway_test."
+        )
+    if test_db_url.strip() == DEFAULT_DEV_DATABASE_URL:
+        raise UnsafeTestDatabaseURLError(
+            f"Refusing to run Postgres integration tests against development URL {test_db_url!r}."
+        )
+    parsed = urlparse(test_db_url)
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_TEST_PG_HOSTS:
+        allowed = ", ".join(sorted(ALLOWED_TEST_PG_HOSTS))
+        raise UnsafeTestDatabaseURLError(
+            f"Refusing to run Postgres tests on TEST_DATABASE_URL={test_db_url!r}: "
+            f"host {host!r} is not an allowed local/CI host ({allowed})."
+        )
+    db_name = parsed.path.lstrip("/").split("/", 1)[0]
+    if not db_name or not _PG_DB_NAME_RE.fullmatch(db_name):
+        raise UnsafeTestDatabaseURLError(
+            f"Refusing to run Postgres tests on TEST_DATABASE_URL={test_db_url!r}: "
+            f"invalid database name {db_name!r}."
+        )
+    if db_name in FORBIDDEN_TEST_PG_DBS:
+        raise UnsafeTestDatabaseURLError(
+            f"Refusing to run Postgres tests on database {db_name!r}: "
+            f"must use a dedicated test database (for example 'llm_gateway_test')."
+        )
+    return host, db_name
 
 
 def get_test_redis_url() -> str:
@@ -196,6 +256,58 @@ async def drop_test_search_index(client: Redis, index_name: str, key_prefix: str
         await client.ft(index_name).dropindex(delete_documents=True)
     with contextlib.suppress(Exception):
         await client.delete(f"gw:sem_lru:{index_name}")
+
+
+async def _prepare_test_postgres_db(test_db_url: str) -> str | None:
+    """Create the test database if missing and verify connectivity; return skip reason or None."""
+    _host, db_name = validate_test_database_url(test_db_url)
+    parsed = urlparse(test_db_url)
+    admin_url = urlunparse(parsed._replace(path="/postgres", query=""))
+    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT", pool_pre_ping=True)
+    try:
+        async with admin_engine.connect() as conn:
+            exists = (
+                await conn.execute(
+                    text("SELECT 1 FROM pg_database WHERE datname = :db"),
+                    {"db": db_name},
+                )
+            ).scalar_one_or_none()
+            if exists is None:
+                await conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+        return None
+    except Exception as exc:
+        return f"Skipping test: Postgres is not reachable at {test_db_url} ({exc})"
+    finally:
+        await admin_engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def _migrated_test_db() -> str | None:
+    """Session-scoped fixture ensuring `TEST_DATABASE_URL` exists and is migrated to `head`."""
+    db_url = get_test_database_url()
+    try:
+        validate_test_database_url(db_url)
+    except UnsafeTestDatabaseURLError as exc:
+        pytest.fail(str(exc), pytrace=False)
+
+    skip_reason = asyncio.run(_prepare_test_postgres_db(db_url))
+    if skip_reason is not None:
+        return None
+
+    alembic_cfg = Config("alembic.ini")
+    alembic_cfg.set_main_option("sqlalchemy.url", db_url)
+    command.upgrade(alembic_cfg, "head")
+    return db_url
+
+
+@pytest.fixture
+def test_db_url(_migrated_test_db: str | None) -> str:
+    """Return migrated isolated `TEST_DATABASE_URL`, skipping if Postgres is unreachable."""
+    if _migrated_test_db is None:
+        reason = f"Postgres is not reachable at {get_test_database_url()}"
+        print(f"Skipping test: {reason}")
+        pytest.skip(reason)
+    return _migrated_test_db
 
 
 @pytest.fixture

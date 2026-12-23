@@ -1,55 +1,32 @@
 """Integration tests for Alembic 0002 request_logs, async log flushing, and GET /admin/usage."""
 
-import asyncio
-import os
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import httpx
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 from redis.asyncio import Redis
 from sqlalchemy import text
 
 from app.core.config import Settings, load_pricing_config
+from app.db.log_writer import DroppedLogsCounter, RequestLogWriter, make_log_entry
 from app.db.session import create_db_engine_and_sessionmaker
 from app.main import create_app
 from mock_llm.config import MockSettings
 from mock_llm.main import create_app as create_mock_app
 
 
-async def _postgres_available(db_url: str) -> bool:
-    engine, _ = create_db_engine_and_sessionmaker(db_url)
-    try:
-        async with engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
-        return True
-    except Exception:
-        return False
-    finally:
-        await engine.dispose()
-
-
 async def test_postgres_request_logs_flush_and_admin_usage_report(
     real_redis: Redis,
     test_redis_url: str,
+    test_db_url: str,
 ) -> None:
     del real_redis
-    db_url = os.environ.get(
-        "DATABASE_URL",
-        "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway",
-    )
-    if not await _postgres_available(db_url):
-        pytest.skip("Postgres is not reachable on localhost")
+    db_url = test_db_url
 
-    alembic_cfg = Config("alembic.ini")
-    alembic_cfg.set_main_option("sqlalchemy.url", db_url)
-    await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
-
-    # Verify request_logs table and spec indexes exist
+    # Verify request_logs table and spec indexes exist in dedicated test DB
     engine, _ = create_db_engine_and_sessionmaker(db_url)
     try:
         async with engine.connect() as conn:
@@ -159,6 +136,7 @@ async def test_postgres_request_logs_flush_and_admin_usage_report(
             assert body["totals"]["cache_hit_ratio"] == 0.0
 
             by_key = {row["api_key_id"]: row for row in body["by_key"]}
+            assert set(by_key.keys()) == {k1["id"], k2["id"]}
             assert by_key[k1["id"]]["requests"] == 2
             assert by_key[k1["id"]]["prompt_tokens"] == 5
             assert by_key[k1["id"]]["completion_tokens"] == 20
@@ -168,6 +146,22 @@ async def test_postgres_request_logs_flush_and_admin_usage_report(
             assert by_key[k2["id"]]["prompt_tokens"] == 4
             assert by_key[k2["id"]]["completion_tokens"] == 10
             assert by_key[k2["id"]]["cost_usd"] == pytest.approx(expected_k2_cost, rel=1e-9)
+
+            # Query per-key via key_id for both created keys
+            usage_k2 = client.get(
+                "/admin/usage",
+                params={
+                    "key_id": k2["id"],
+                    "from": window_start.isoformat(),
+                    "to": window_end.isoformat(),
+                },
+                headers=admin_headers,
+            )
+            assert usage_k2.status_code == 200
+            k2_body = usage_k2.json()
+            assert k2_body["totals"]["requests"] == 1
+            assert k2_body["totals"]["total_tokens"] == 14
+            assert k2_body["totals"]["cost_usd"] == pytest.approx(expected_k2_cost, rel=1e-9)
 
             by_model = {row["model"]: row for row in body["by_model"]}
             assert by_model["mock-small"]["requests"] == 2
@@ -256,3 +250,73 @@ async def test_postgres_request_logs_flush_and_admin_usage_report(
         finally:
             await engine.dispose()
         await http_client.aclose()
+
+
+async def test_postgres_log_writer_on_conflict_do_nothing_deduplicates_duplicate_batch(
+    test_db_url: str,
+) -> None:
+    engine, session_factory = create_db_engine_and_sessionmaker(test_db_url)
+    failed_counter = DroppedLogsCounter()
+    writer = RequestLogWriter(
+        session_factory,
+        batch_size=10,
+        failed_writes_counter=failed_counter,
+    )
+    id1 = uuid.uuid4()
+    id2 = uuid.uuid4()
+    batch = [
+        make_log_entry(
+            request_id=str(id1),
+            api_key_id=None,
+            requested_model="fast",
+            resolved_provider="mock",
+            resolved_model="mock-small",
+            route_reason="direct",
+            cache_status="MISS",
+            status_code=200,
+            stream=False,
+            prompt_tokens=5,
+            completion_tokens=7,
+            tokens_estimated=False,
+            cost_usd=Decimal("0"),
+            latency_ms=1.5,
+        ),
+        make_log_entry(
+            request_id=str(id2),
+            api_key_id=None,
+            requested_model="fast",
+            resolved_provider="mock",
+            resolved_model="mock-small",
+            route_reason="direct",
+            cache_status="MISS",
+            status_code=200,
+            stream=False,
+            prompt_tokens=6,
+            completion_tokens=8,
+            tokens_estimated=False,
+            cost_usd=Decimal("0"),
+            latency_ms=2.5,
+        ),
+    ]
+    try:
+        # Write the identical batch twice (simulating replay after mid-commit cancellation)
+        await writer._write_batch(batch)
+        await writer._write_batch(batch)
+        assert failed_counter.value == 0
+
+        async with engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text("SELECT id FROM request_logs WHERE id IN (:id1, :id2) ORDER BY id"),
+                    {"id1": id1, "id2": id2},
+                )
+            ).all()
+            assert {row.id for row in rows} == {id1, id2}
+            assert len(rows) == 2
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM request_logs WHERE id IN (:id1, :id2)"),
+                {"id1": id1, "id2": id2},
+            )
+        await engine.dispose()

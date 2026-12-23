@@ -14,6 +14,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from app.core.auth import AuthenticatedKey, hash_api_key, require_api_key
 from app.core.config import Settings
 from app.core.redis_backoff import RedisBackoff
+from app.db.log_writer import RequestLogWriter
 from app.db.models import APIKey
 from app.db.session import get_db_session
 from app.main import create_app
@@ -176,6 +177,7 @@ def _make_gateway(
         settings=Settings(_env_file=None, admin_token="rl-admin-secret-token"),
         http_client=http_client,
         redis_client=redis_client,
+        log_writer=RequestLogWriter(None),
     )
     app.dependency_overrides[require_api_key] = lambda: key
     return app, http_client
@@ -285,6 +287,7 @@ async def test_admin_can_create_and_update_unlimited_zero_rpm_key() -> None:
         http_client=http_client,
         session_factory=session_factory,  # type: ignore[arg-type]
         redis_client=fake_redis,  # type: ignore[arg-type]
+        log_writer=RequestLogWriter(None),
     )
 
     async def _override_db_session() -> Any:
@@ -342,6 +345,7 @@ async def test_validation_and_413_errors_do_not_consume_rate_limit_tokens() -> N
         ),
         http_client=http_client,
         redis_client=fake_redis,  # type: ignore[arg-type]
+        log_writer=RequestLogWriter(None),
     )
     app.dependency_overrides[require_api_key] = lambda: key
 
@@ -472,6 +476,7 @@ async def test_shared_redis_backoff_across_auth_cache_and_rate_limiter() -> None
         http_client=http_client,
         session_factory=session_factory,  # type: ignore[arg-type]
         redis_client=flaky,  # type: ignore[arg-type]
+        log_writer=RequestLogWriter(None),
     )
     shared_backoff = RedisBackoff(backoff_seconds=5.0, clock=lambda: now[0])
     app.state.redis_backoff = shared_backoff
@@ -544,6 +549,7 @@ async def test_tpm_rejection_does_not_consume_rpm_and_uses_default_max_tokens() 
         ),
         http_client=http_client,
         redis_client=fake_redis,  # type: ignore[arg-type]
+        log_writer=RequestLogWriter(None),
     )
     app.dependency_overrides[require_api_key] = lambda: key
 
@@ -596,6 +602,7 @@ async def test_tpm_full_refund_on_upstream_error() -> None:
         settings=Settings(_env_file=None, admin_token="rl-admin-secret-token"),
         http_client=http_client,
         redis_client=fake_redis,  # type: ignore[arg-type]
+        log_writer=RequestLogWriter(None),
     )
     app.dependency_overrides[require_api_key] = lambda: key
 

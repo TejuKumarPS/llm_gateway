@@ -1,11 +1,9 @@
 """Integration tests for Alembic migrations, Postgres api_keys, and Redis auth cache."""
 
 import asyncio
-import os
 import uuid
 
 import httpx
-import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
@@ -20,34 +18,14 @@ from mock_llm.config import MockSettings
 from mock_llm.main import create_app as create_mock_app
 
 
-async def _postgres_available(db_url: str) -> bool:
-    engine, _ = create_db_engine_and_sessionmaker(db_url)
-    try:
-        async with engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
-        return True
-    except Exception:
-        return False
-    finally:
-        await engine.dispose()
-
-
 async def test_postgres_alembic_and_auth_lifecycle(
     real_redis: Redis,
     test_redis_url: str,
+    test_db_url: str,
 ) -> None:
-    db_url = os.environ.get(
-        "DATABASE_URL",
-        "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway",
-    )
-
-    if not await _postgres_available(db_url):
-        pytest.skip("Postgres is not reachable on localhost")
-
-    # Run Alembic upgrade head against real Postgres (off the active asyncio loop)
+    db_url = test_db_url
     alembic_cfg = Config("alembic.ini")
     alembic_cfg.set_main_option("sqlalchemy.url", db_url)
-    await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
 
     settings = Settings(
         _env_file=None,

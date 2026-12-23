@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from app.core.auth import AuthenticatedKey, require_api_key
 from app.core.config import AliasConfig, CandidateConfig, ModelsConfig, Settings
+from app.db.log_writer import RequestLogWriter
 from app.main import create_app
 from app.providers import OpenAICompatProvider, ProviderError
 from mock_llm.config import MockSettings
@@ -44,13 +45,16 @@ def _make_gateway_with_mock_asgi(
         create_app(
             settings=gateway_settings or Settings(_env_file=None),
             http_client=shared_client,
+            log_writer=RequestLogWriter(None),
         )
     )
     return TestClient(app), shared_client
 
 
 def test_list_models_returns_openai_format() -> None:
-    app = _with_test_auth(create_app(Settings(_env_file=None)))
+    app = _with_test_auth(
+        create_app(Settings(_env_file=None), log_writer=RequestLogWriter(None))
+    )
     with TestClient(app) as client:
         resp = client.get("/v1/models")
 
@@ -64,7 +68,7 @@ def test_list_models_returns_openai_format() -> None:
 
 
 def test_shared_http_client_lifespan() -> None:
-    app = create_app(Settings(_env_file=None))
+    app = create_app(Settings(_env_file=None), log_writer=RequestLogWriter(None))
     with TestClient(app):
         client_ref = app.state.http_client
         assert isinstance(client_ref, httpx.AsyncClient)
@@ -137,7 +141,12 @@ async def test_unknown_request_fields_and_provider_auth_pass_through() -> None:
         provider_openai_base_url="https://api.openai.com/v1",
     )
     app = _with_test_auth(
-        create_app(settings=settings, models_config=models, http_client=shared_client)
+        create_app(
+            settings=settings,
+            models_config=models,
+            http_client=shared_client,
+            log_writer=RequestLogWriter(None),
+        )
     )
 
     try:
@@ -231,7 +240,11 @@ async def test_proxy_error_cases() -> None:
 
     timeout_shared = httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler))
     timeout_app = _with_test_auth(
-        create_app(Settings(_env_file=None), http_client=timeout_shared)
+        create_app(
+            Settings(_env_file=None),
+            http_client=timeout_shared,
+            log_writer=RequestLogWriter(None),
+        )
     )
     try:
         with TestClient(timeout_app) as client:
@@ -257,6 +270,7 @@ async def test_chunked_body_limit_stops_early_and_exact_limit_succeeds() -> None
         create_app(
             settings=Settings(_env_file=None, max_request_body_bytes=exact_limit),
             http_client=upstream_client,
+            log_writer=RequestLogWriter(None),
         )
     )
 
@@ -335,7 +349,13 @@ async def test_upstream_error_mapping(
         )
 
     shared_client = httpx.AsyncClient(transport=httpx.MockTransport(error_handler))
-    app = _with_test_auth(create_app(Settings(_env_file=None), http_client=shared_client))
+    app = _with_test_auth(
+        create_app(
+            Settings(_env_file=None),
+            http_client=shared_client,
+            log_writer=RequestLogWriter(None),
+        )
+    )
 
     try:
         # Verify ProviderError preserves retryable flag

@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from app.core.auth import AuthenticatedKey, require_api_key
 from app.core.config import AliasConfig, CandidateConfig, ModelsConfig, ProviderConfig, Settings
+from app.db.log_writer import RequestLogWriter
 from app.main import create_app
 from app.pipeline.streaming import SSEAccumulator
 from mock_llm.config import MockSettings
@@ -21,7 +22,11 @@ from mock_llm.main import create_app as create_mock_app
 
 
 def _make_gateway_app(http_client: httpx.AsyncClient) -> FastAPI:
-    app = create_app(Settings(_env_file=None), http_client=http_client)
+    app = create_app(
+        Settings(_env_file=None),
+        http_client=http_client,
+        log_writer=RequestLogWriter(None),
+    )
     key = AuthenticatedKey(
         id=uuid.UUID("00000000-0000-0000-0000-000000000001"),
         name="test-key",
@@ -297,7 +302,10 @@ async def test_streaming_captures_usage_when_present_and_estimates_when_absent()
         },
     )
     gateway_no_inject = create_app(
-        Settings(_env_file=None), models_config=no_usage_models, http_client=shared_client
+        Settings(_env_file=None),
+        models_config=no_usage_models,
+        http_client=shared_client,
+        log_writer=RequestLogWriter(None),
     )
     gateway_no_inject.dependency_overrides[require_api_key] = gateway_app.dependency_overrides[
         require_api_key

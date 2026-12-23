@@ -99,3 +99,45 @@ async def test_drop_test_search_index_refuses_prod_and_never_touches_redis(
             index_name,
             key_prefix,
         )
+
+
+def test_validate_test_database_url_accepts_safe_test_db() -> None:
+    assert conftest.validate_test_database_url(
+        "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway_test",
+        database_url="postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway",
+    ) == ("localhost", "llm_gateway_test")
+
+
+@pytest.mark.parametrize(
+    ("bad_test_url", "dev_url", "match"),
+    [
+        (
+            "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway",
+            "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway",
+            "equals DATABASE_URL",
+        ),
+        (
+            "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway_custom",
+            "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway_custom",
+            "equals DATABASE_URL",
+        ),
+        (
+            "postgresql+asyncpg://postgres:postgres@localhost:5433/postgres",
+            "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway",
+            "dedicated test database",
+        ),
+        (
+            "postgresql+asyncpg://postgres:postgres@prod-pg.example.com:5432/llm_gateway_test",
+            "postgresql+asyncpg://postgres:postgres@localhost:5433/llm_gateway",
+            "not an allowed local/CI host",
+        ),
+    ],
+)
+def test_validate_test_database_url_refuses_dev_or_unsafe_targets(
+    bad_test_url: str,
+    dev_url: str,
+    match: str,
+) -> None:
+    with pytest.raises(conftest.UnsafeTestDatabaseURLError, match=match):
+        conftest.validate_test_database_url(bad_test_url, database_url=dev_url)
+
