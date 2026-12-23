@@ -13,7 +13,14 @@ from fastapi import FastAPI
 from prometheus_client.parser import text_string_to_metric_families
 
 from app.core.auth import AuthenticatedKey, require_api_key
-from app.core.config import AliasConfig, CandidateConfig, ModelsConfig, PricingConfig, Settings
+from app.core.config import (
+    AliasConfig,
+    CandidateConfig,
+    ModelsConfig,
+    PricingConfig,
+    ProviderConfig,
+    Settings,
+)
 from app.db.log_writer import RequestLogWriter
 from app.db.models import RequestLog
 from app.main import create_app
@@ -144,8 +151,17 @@ def _make_gateway(
         upstream_retry_after_max_seconds=30.0,
         upstream_total_timeout_seconds=60.0,
     )
+    single_candidate_models = ModelsConfig(
+        providers={"mock": ProviderConfig(supports_stream_usage=True)},
+        aliases={
+            "fast": AliasConfig(
+                candidates=[CandidateConfig(provider="mock", model="mock-small")]
+            )
+        },
+    )
     app = create_app(
         settings=cfg,
+        models_config=single_candidate_models,
         pricing_config=pricing_config,
         http_client=http_client,
         redis_client=redis_client,

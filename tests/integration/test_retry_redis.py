@@ -114,6 +114,7 @@ async def test_real_redis_tpm_bucket_is_exact_after_retried_request(real_redis: 
 
             fail_resp = await api.post(
                 "/v1/chat/completions",
+                headers={"X-GW-Fallback": "off"},
                 json={
                     "model": "fast",
                     "messages": [{"role": "user", "content": "hello world"}],
@@ -207,3 +208,101 @@ async def test_mock_server_error_sequence_with_retries_and_real_redis(real_redis
     expected_floor = tpm_limit - total_tokens_consumed
     max_refill = (elapsed_s + 0.1) * (tpm_limit / 60.0)
     assert expected_floor <= float(raw_tokens) <= expected_floor + max_refill
+
+
+async def test_real_redis_tpm_and_dual_mock_services_fallback(real_redis: Redis) -> None:
+    """Primary mock scripted fail,fail,fail -> mock_b answers with exact real-Redis TPM."""
+    key_id = uuid.uuid4()
+    tpm_key = tpm_bucket_key(key_id)
+    tpm_limit = 1000
+    auth_key = AuthenticatedKey(
+        id=key_id,
+        name="dual-mock-fallback",
+        key_prefix="gw_live_dualfb",
+        rpm_limit=100,
+        tpm_limit=tpm_limit,
+        daily_budget_usd=None,
+        cache_namespace="dual-mock-fb",
+        is_active=True,
+    )
+
+    mock_primary = create_mock_app(
+        MockSettings(output_tokens=10, error_sequence="fail,fail,fail", error_status_code=503)
+    )
+    mock_secondary = create_mock_app(MockSettings(output_tokens=12, error_rate=0.0))
+    transport_primary = httpx.ASGITransport(app=mock_primary)
+    transport_secondary = httpx.ASGITransport(app=mock_secondary)
+
+    async def dual_host_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "mock-llm-b":
+            return await transport_secondary.handle_async_request(request)
+        return await transport_primary.handle_async_request(request)
+
+    upstream_client = httpx.AsyncClient(transport=httpx.MockTransport(dual_host_handler))
+    metrics = GatewayMetrics()
+
+    async def instant_sleep(_delay: float) -> None:
+        return None
+
+    app = create_app(
+        settings=Settings(
+            _env_file=None,
+            admin_token="dual-mock-admin-secret",
+            upstream_max_retries=2,
+            upstream_retry_budget_ratio=1.0,
+            upstream_retry_budget_min_allowance=5,
+        ),
+        http_client=upstream_client,
+        redis_client=real_redis,
+        log_writer=RequestLogWriter(None),
+        metrics=metrics,
+        retry_sleep=instant_sleep,
+        retry_rng=lambda: 0.5,
+    )
+    app.dependency_overrides[require_api_key] = lambda: auth_key
+
+    t_start = time.monotonic()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gw.test"
+        ) as api:
+            resp = await api.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "fast",
+                    "messages": [{"role": "user", "content": "hello fallback world"}],
+                    "max_tokens": 100,
+                },
+            )
+            m_text = (
+                await api.get(
+                    "/metrics",
+                    headers={"Authorization": "Bearer dual-mock-admin-secret"},
+                )
+            ).text
+    finally:
+        await upstream_client.aclose()
+
+    elapsed_s = max(0.05, time.monotonic() - t_start)
+    assert resp.status_code == 200
+    assert resp.headers["X-GW-Provider"] == "mock_b"
+    assert resp.headers["X-GW-Model"] == "mock-small"
+    used_tokens = int(resp.json()["usage"]["total_tokens"])
+    assert int(resp.json()["usage"]["completion_tokens"]) == 12
+
+    raw_tokens = await real_redis.hget(tpm_key, "tokens")
+    assert raw_tokens is not None
+    expected_floor = tpm_limit - used_tokens
+    max_refill = (elapsed_s + 0.1) * (tpm_limit / 60.0)
+    assert expected_floor <= float(raw_tokens) <= expected_floor + max_refill
+
+    assert (
+        _metric_total(
+            m_text,
+            "gw_fallbacks_total",
+            {"from_provider": "mock", "to_provider": "mock_b", "reason": "5xx"},
+        )
+        == 1.0
+    )
+    assert _metric_total(m_text, "gw_retries_total", {"provider": "mock", "reason": "5xx"}) == 2.0
+

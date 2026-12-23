@@ -4,6 +4,8 @@
 providers:
   mock:
     supports_stream_usage: true
+  mock_b:
+    supports_stream_usage: true
   openai:
     supports_stream_usage: true
   groq:
@@ -13,6 +15,8 @@ aliases:
   fast:
     candidates:
       - provider: mock
+        model: mock-small
+      - provider: mock_b
         model: mock-small
   strong:
     candidates:

@@ -94,6 +94,7 @@ def test_request_log_model_has_no_prompt_or_response_columns() -> None:
         "ttfb_ms",
         "retries",
         "fallback_used",
+        "attempted_candidates",
         "error_type",
     }
     assert expected_cols == col_names

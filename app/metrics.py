@@ -45,10 +45,13 @@ DURATION_BUCKETS = (
     60.0,
 )
 
-_KNOWN_PROVIDERS = frozenset({"mock", "openai", "groq", "none"})
+_KNOWN_PROVIDERS = frozenset({"mock", "mock_b", "openai", "groq", "none"})
 _KNOWN_CACHE_STATUSES = frozenset({"HIT-EXACT", "HIT-SEMANTIC", "MISS", "BYPASS"})
 _KNOWN_RATE_LIMIT_REASONS = frozenset({"rpm", "tpm", "both", "budget"})
 _KNOWN_RETRY_REASONS = frozenset({"connect_error", "timeout", "429", "5xx", "unknown"})
+_KNOWN_FALLBACK_REASONS = frozenset(
+    {"connect_error", "timeout", "429", "5xx", "401", "403", "404", "config_error", "unknown"}
+)
 _KNOWN_TIMEOUT_TYPES = frozenset({"connect", "ttft", "idle", "total"})
 _KNOWN_DB_COMPONENTS = frozenset({"auth", "admin", "readyz"})
 _KNOWN_DB_ERROR_REASONS = frozenset({"timeout", "connect_error", "unavailable"})
@@ -203,6 +206,18 @@ class GatewayMetrics:
             labelnames=("provider",),
             registry=self.registry,
         )
+        self.fallbacks_total = Counter(
+            "gw_fallbacks_total",
+            "Total fallback transitions across candidates by provider pair and bounded reason.",
+            labelnames=("from_provider", "to_provider", "reason"),
+            registry=self.registry,
+        )
+        self.attempts_per_request = Histogram(
+            "gw_attempts_per_request",
+            "Total upstream attempts per client request across retries and fallbacks.",
+            buckets=(1, 2, 3, 4, 5, 6),
+            registry=self.registry,
+        )
         self.db_errors_total = Counter(
             "gw_db_errors_total",
             "Total Postgres connectivity or timeout errors by component and bounded reason.",
@@ -314,6 +329,27 @@ class GatewayMetrics:
         """Increment Prometheus retry budget exhausted counter for a sanitized provider."""
         with _safe_record("gw_retry_budget_exhausted_total"):
             self.retry_budget_exhausted_total.labels(provider=provider).inc()
+
+    def record_fallback(
+        self,
+        *,
+        from_provider: str,
+        to_provider: str,
+        reason: str,
+    ) -> None:
+        """Increment Prometheus fallback counter with bounded provider and reason labels."""
+        bounded_reason = reason if reason in _KNOWN_FALLBACK_REASONS else "unknown"
+        with _safe_record("gw_fallbacks_total"):
+            self.fallbacks_total.labels(
+                from_provider=from_provider,
+                to_provider=to_provider,
+                reason=bounded_reason,
+            ).inc()
+
+    def record_attempts(self, attempts: int) -> None:
+        """Observe total upstream attempt count for a single client request."""
+        with _safe_record("gw_attempts_per_request"):
+            self.attempts_per_request.observe(max(0, attempts))
 
     def record_db_error(self, *, component: str, reason: str) -> None:
         """Increment Postgres error counter with bounded component and reason labels."""

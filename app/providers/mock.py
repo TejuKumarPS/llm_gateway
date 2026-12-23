@@ -13,9 +13,9 @@ def _normalize_v1_url(base_url: str) -> str:
 class MockProvider(OpenAICompatProvider):
     """Adapter for the local `mock_llm` service."""
 
-    def __init__(self, base_url: str, client: httpx.AsyncClient) -> None:
+    def __init__(self, base_url: str, client: httpx.AsyncClient, *, name: str = "mock") -> None:
         super().__init__(
-            name="mock",
+            name=name,
             base_url=_normalize_v1_url(base_url),
             client=client,
             api_key=None,

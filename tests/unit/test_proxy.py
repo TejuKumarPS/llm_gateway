@@ -1,5 +1,6 @@
 """Unit tests for provider adapters, GET /v1/models, and non-streaming proxy."""
 
+import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -234,14 +235,20 @@ async def test_proxy_error_cases() -> None:
     finally:
         await err_shared.aclose()
 
-    # 3. Upstream timeout -> 504
-    def timeout_handler(_request: httpx.Request) -> httpx.Response:
+    # 3. Total deadline exceeded on slow upstream timeout -> 504
+    async def timeout_handler(_request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.08)
         raise httpx.ReadTimeout("timed out")
 
     timeout_shared = httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler))
     timeout_app = _with_test_auth(
         create_app(
-            Settings(_env_file=None),
+            Settings(
+                _env_file=None,
+                upstream_total_timeout_seconds=0.04,
+                upstream_candidate_timeout_seconds=0.04,
+                upstream_max_retries=0,
+            ),
             http_client=timeout_shared,
             log_writer=RequestLogWriter(None),
         )
@@ -324,7 +331,7 @@ async def test_chunked_body_limit_stops_early_and_exact_limit_succeeds() -> None
     ),
     [
         (400, "Invalid temperature value", 400, "invalid_request_error", False, True),
-        (404, "Model not found upstream", 400, "invalid_request_error", False, True),
+        (404, "Model not found upstream", 502, "upstream_error", False, True),
         (413, "Prompt exceeds upstream limit", 400, "invalid_request_error", False, True),
         (422, "Unprocessable upstream payload", 400, "invalid_request_error", False, True),
         (401, "Incorrect API key provided: sk-secret-123", 502, "upstream_error", False, False),

@@ -25,6 +25,7 @@ from app.core.errors import (
     GatewayTimeoutError,
     PayloadTooLargeError,
     RateLimitError,
+    ServiceUnavailableError,
     UpstreamError,
 )
 from app.core.tokens import count_text_tokens, estimate_messages_tokens
@@ -37,13 +38,16 @@ from app.pipeline.cache import (
     evaluate_request_eligibility,
     replay_cached_sse,
 )
+from app.pipeline.fallback import (
+    FallbackExecutionError,
+    execute_with_fallback,
+)
+from app.pipeline.fallback import should_skip_candidate as default_should_skip_candidate
 from app.pipeline.ratelimit import RPMRateLimiter
 from app.pipeline.retry import (
     ClientDisconnectedError,
     ProviderRetryBudget,
     RetryConfig,
-    RetryExecutionError,
-    execute_with_retry,
 )
 from app.pipeline.semantic_cache import (
     SemanticCache,
@@ -57,6 +61,7 @@ from app.pipeline.streaming import (
     stream_upstream_sse,
 )
 from app.providers import ProviderError, build_provider
+from app.providers.base import BaseProvider
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(tags=["chat"])
@@ -83,10 +88,10 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = False
 
 
-def _resolve_candidate(
+def _resolve_candidates(
     alias_name: str, models_config: ModelsConfig
-) -> tuple[CandidateConfig, str]:
-    """Resolve a requested model alias to `(primary_candidate, route_reason)`."""
+) -> tuple[list[CandidateConfig], str]:
+    """Resolve a requested model alias to `(ordered_candidates, route_reason)`."""
     alias = models_config.get_alias(alias_name)
     if alias is None:
         raise BadRequestError(
@@ -96,7 +101,7 @@ def _resolve_candidate(
         )
 
     if alias.candidates:
-        return alias.candidates[0], "direct"
+        return list(alias.candidates), "direct"
 
     # Simple default for routed aliases (e.g. `auto`) until rule-based routing lands in S21.
     target_alias_name = alias.tiers.get("cheap") or next(iter(alias.tiers.values()))
@@ -107,7 +112,7 @@ def _resolve_candidate(
             code="invalid_model_config",
             param="model",
         )
-    return target_alias.candidates[0], f"{alias_name}:default_{target_alias_name}"
+    return list(target_alias.candidates), f"{alias_name}:default_{target_alias_name}"
 
 
 async def _parse_chat_request(
@@ -152,7 +157,7 @@ def _map_provider_error(exc: ProviderError) -> GatewayError:
     """Translate a `ProviderError` into the client-facing `GatewayError`."""
     if exc.status_code == 504:
         return GatewayTimeoutError(exc.message)
-    if exc.status_code in {400, 404, 413, 422}:
+    if exc.status_code in {400, 413, 422}:
         return BadRequestError(exc.message)
     if exc.status_code in {401, 403}:
         return UpstreamError(
@@ -207,6 +212,8 @@ def _enqueue_request_log(
     ttfb_ms: float | None = None,
     similarity_score: float | None = None,
     retries: int = 0,
+    fallback_used: bool = False,
+    attempted_candidates: int | None = None,
     error_type: str | None = None,
 ) -> None:
     if log_writer is None:
@@ -231,6 +238,8 @@ def _enqueue_request_log(
             ttfb_ms=ttfb_ms,
             similarity_score=similarity_score,
             retries=retries,
+            fallback_used=fallback_used,
+            attempted_candidates=attempted_candidates,
             error_type=error_type,
         )
     )
@@ -350,13 +359,8 @@ async def chat_completions(
             )
 
     try:
-        candidate, route_reason = _resolve_candidate(payload.model, models_config)
-        provider = build_provider(
-            candidate.provider,
-            settings,
-            http_client,
-            base_url_override=candidate.base_url,
-        )
+        candidates, route_reason = _resolve_candidates(payload.model, models_config)
+        primary_candidate = candidates[0]
     except GatewayError as exc:
         await _refund_reserved(0)
         elapsed_s = time.perf_counter() - req_start
@@ -392,7 +396,7 @@ async def chat_completions(
         await _refund_reserved(0)
         raise
 
-    safe_provider = sanitize_provider_label(candidate.provider, models_config)
+    primary_safe_provider = sanitize_provider_label(primary_candidate.provider, models_config)
     client_stream_options = raw_request_payload.get("stream_options")
     client_requested_usage = isinstance(client_stream_options, dict) and bool(
         client_stream_options.get("include_usage", False)
@@ -433,7 +437,7 @@ async def chat_completions(
 
         hit_headers: dict[str, str] = {
             "X-GW-Provider": "cache",
-            "X-GW-Model": str(cached_response.get("model") or candidate.model),
+            "X-GW-Model": str(cached_response.get("model") or primary_candidate.model),
             "X-GW-Cache": hit_status,
             **effective_rl.headers(),
         }
@@ -452,7 +456,7 @@ async def chat_completions(
             metrics.record_request(
                 status=200,
                 cache=hit_status,
-                provider=safe_provider,
+                provider=primary_safe_provider,
                 model=safe_model,
                 duration_seconds=total_s,
                 overhead_seconds=total_s,
@@ -470,8 +474,8 @@ async def chat_completions(
             request=request,
             api_key=api_key,
             requested_model=payload.model,
-            resolved_provider=candidate.provider,
-            resolved_model=str(cached_response.get("model") or candidate.model),
+            resolved_provider=primary_candidate.provider,
+            resolved_model=str(cached_response.get("model") or primary_candidate.model),
             route_reason=route_reason,
             cache_status=hit_status,
             similarity_score=similarity_score,
@@ -538,14 +542,35 @@ async def chat_completions(
 
         cache_status = "MISS"
 
-    upstream_payload = dict(raw_request_payload)
-    upstream_payload["model"] = candidate.model
-    gateway_headers = {
-        "X-GW-Provider": candidate.provider,
-        "X-GW-Model": candidate.model,
-        "X-GW-Cache": cache_status,
-        **rl_result.headers(),
-    }
+    fallback_disabled = request.headers.get("x-gw-fallback", "").strip().lower() == "off"
+    skip_candidate_fn: Callable[[CandidateConfig], bool] = getattr(
+        request.app.state, "should_skip_candidate", default_should_skip_candidate
+    )
+
+    def _build_candidate_provider(cand: CandidateConfig) -> BaseProvider:
+        return build_provider(
+            cand.provider,
+            settings,
+            http_client,
+            base_url_override=cand.base_url,
+        )
+
+    def _prepare_candidate_payload(cand: CandidateConfig) -> tuple[dict[str, Any], bool]:
+        cand_payload = dict(raw_request_payload)
+        cand_payload["model"] = cand.model
+        strip_usage = False
+        if (
+            payload.stream
+            and not client_requested_usage
+            and models_config.supports_stream_usage(cand.provider)
+        ):
+            merged_options = (
+                dict(client_stream_options) if isinstance(client_stream_options, dict) else {}
+            )
+            merged_options["include_usage"] = True
+            cand_payload["stream_options"] = merged_options
+            strip_usage = True
+        return cand_payload, strip_usage
 
     retry_cfg = RetryConfig(
         connect_timeout_seconds=settings.upstream_connect_timeout_seconds,
@@ -572,7 +597,11 @@ async def chat_completions(
     )
 
     on_retry = (
-        (lambda reason: metrics.record_retry(provider=safe_provider, reason=reason))
+        (
+            lambda prov_name, reason: metrics.record_retry(
+                provider=sanitize_provider_label(prov_name, models_config), reason=reason
+            )
+        )
         if metrics is not None
         else None
     )
@@ -582,21 +611,45 @@ async def chat_completions(
         else None
     )
     on_budget_exhausted = (
-        (lambda: metrics.record_retry_budget_exhausted(provider=safe_provider))
+        (
+            lambda prov_name: metrics.record_retry_budget_exhausted(
+                provider=sanitize_provider_label(prov_name, models_config)
+            )
+        )
+        if metrics is not None
+        else None
+    )
+    on_fallback = (
+        (
+            lambda from_p, to_p, reason: metrics.record_fallback(
+                from_provider=sanitize_provider_label(from_p, models_config),
+                to_provider=sanitize_provider_label(to_p, models_config),
+                reason=reason,
+            )
+        )
         if metrics is not None
         else None
     )
 
     async def _record_disconnect(
-        *, stream_flag: bool, overhead_s: float, retries_count: int
+        *,
+        stream_flag: bool,
+        overhead_s: float,
+        retries_count: int,
+        attempts_count: int,
+        attempted_candidates: int,
+        candidate_ref: CandidateConfig,
     ) -> Response:
         await _refund_reserved(0)
         elapsed_s = time.perf_counter() - req_start
+        safe_cand_provider = sanitize_provider_label(candidate_ref.provider, models_config)
         if metrics is not None:
+            if attempts_count > 0:
+                metrics.record_attempts(attempts_count)
             metrics.record_request(
                 status=499,
                 cache=cache_status,
-                provider=safe_provider,
+                provider=safe_cand_provider,
                 model=safe_model,
                 duration_seconds=elapsed_s,
                 overhead_seconds=overhead_s,
@@ -606,8 +659,8 @@ async def chat_completions(
             request=request,
             api_key=api_key,
             requested_model=payload.model,
-            resolved_provider=candidate.provider,
-            resolved_model=candidate.model,
+            resolved_provider=candidate_ref.provider,
+            resolved_model=candidate_ref.model,
             route_reason=route_reason,
             cache_status=cache_status,
             status_code=499,
@@ -618,6 +671,8 @@ async def chat_completions(
             cost_usd=Decimal("0"),
             latency_ms=elapsed_s * 1000.0,
             retries=retries_count,
+            fallback_used=attempted_candidates > 1,
+            attempted_candidates=attempted_candidates,
             error_type="client_disconnected",
         )
         return Response(status_code=499)
@@ -628,18 +683,24 @@ async def chat_completions(
         stream_flag: bool,
         overhead_s: float,
         retries_count: int,
+        attempts_count: int,
+        attempted_candidates: int,
+        fallback_used: bool,
+        candidate_ref: CandidateConfig,
     ) -> GatewayError:
         mapped = _map_provider_error(exc)
         elapsed_s = time.perf_counter() - req_start
+        safe_cand_provider = sanitize_provider_label(candidate_ref.provider, models_config)
         if metrics is not None:
+            metrics.record_attempts(attempts_count)
             metrics.record_upstream_error(
-                provider=safe_provider,
+                provider=safe_cand_provider,
                 error_type=mapped.code or mapped.error_type,
             )
             metrics.record_request(
                 status=mapped.status_code,
                 cache=cache_status,
-                provider=safe_provider,
+                provider=safe_cand_provider,
                 model=safe_model,
                 duration_seconds=elapsed_s,
                 overhead_seconds=overhead_s,
@@ -649,8 +710,8 @@ async def chat_completions(
             request=request,
             api_key=api_key,
             requested_model=payload.model,
-            resolved_provider=candidate.provider,
-            resolved_model=candidate.model,
+            resolved_provider=candidate_ref.provider,
+            resolved_model=candidate_ref.model,
             route_reason=route_reason,
             cache_status=cache_status,
             status_code=mapped.status_code,
@@ -661,76 +722,99 @@ async def chat_completions(
             cost_usd=Decimal("0"),
             latency_ms=elapsed_s * 1000.0,
             retries=retries_count,
+            fallback_used=fallback_used,
+            attempted_candidates=attempted_candidates,
             error_type=mapped.code or mapped.error_type,
         )
         return mapped
 
     if payload.stream:
-        strip_usage_chunk = False
-        if not client_requested_usage and models_config.supports_stream_usage(
-            candidate.provider
-        ):
-            merged_options = (
-                dict(client_stream_options) if isinstance(client_stream_options, dict) else {}
-            )
-            merged_options["include_usage"] = True
-            upstream_payload["stream_options"] = merged_options
-            strip_usage_chunk = True
-
         pre_stream_overhead_s = time.perf_counter() - req_start
-        stream_deadline = retry_clock() + retry_cfg.total_timeout_seconds
 
         async def _stream_attempt(
-            attempt_timeout: httpx.Timeout, attempt_remaining: float
-        ) -> OpenedUpstreamStream:
-            raw_stream = await provider.stream_chat_completion(
-                upstream_payload, timeout=attempt_timeout
+            cand: CandidateConfig,
+            prov: BaseProvider,
+            attempt_timeout: httpx.Timeout,
+            attempt_remaining: float,
+        ) -> tuple[OpenedUpstreamStream, bool]:
+            cand_payload, strip_usage = _prepare_candidate_payload(cand)
+            raw_stream = await prov.stream_chat_completion(
+                cand_payload, timeout=attempt_timeout
             )
-            return await open_stream_with_first_chunk(
+            opened = await open_stream_with_first_chunk(
                 raw_stream,
-                provider_name=candidate.provider,
+                provider_name=cand.provider,
                 ttft_timeout_seconds=retry_cfg.ttft_timeout_seconds,
                 total_remaining_seconds=attempt_remaining,
-                strip_usage_chunk=strip_usage_chunk,
+                strip_usage_chunk=strip_usage,
                 clock=retry_clock,
             )
+            return opened, strip_usage
 
         try:
-            retry_outcome = await execute_with_retry(
+            stream_fb = await execute_with_fallback(
                 request=request,
-                provider_name=candidate.provider,
-                config=retry_cfg,
+                candidates=candidates,
+                fallback_disabled=fallback_disabled,
+                settings=settings,
+                retry_cfg=retry_cfg,
                 budget=retry_budget,
+                provider_builder=_build_candidate_provider,
                 attempt_fn=_stream_attempt,
                 is_stream=True,
+                skip_candidate_fn=skip_candidate_fn,
                 clock=retry_clock,
                 sleep_fn=retry_sleep,
                 rng=retry_rng,
                 on_retry=on_retry,
                 on_timeout=on_timeout,
                 on_budget_exhausted=on_budget_exhausted,
+                on_fallback=on_fallback,
             )
         except ClientDisconnectedError as disc:
             return await _record_disconnect(
                 stream_flag=True,
                 overhead_s=pre_stream_overhead_s,
                 retries_count=disc.retries,
+                attempts_count=disc.attempts,
+                attempted_candidates=disc.attempted_candidates,
+                candidate_ref=primary_candidate,
             )
         except asyncio.CancelledError:
             await _refund_reserved(0)
             raise
-        except RetryExecutionError as r_exc:
+        except FallbackExecutionError as fb_exc:
             await _refund_reserved(0)
+            if fb_exc.all_skipped:
+                raise ServiceUnavailableError(
+                    "All upstream providers unavailable", code="circuit_open"
+                ) from fb_exc
             mapped = _record_upstream_failure(
-                exc=r_exc.error,
+                exc=fb_exc.error,
                 stream_flag=True,
                 overhead_s=pre_stream_overhead_s,
-                retries_count=r_exc.retries,
+                retries_count=fb_exc.retries,
+                attempts_count=fb_exc.attempts,
+                attempted_candidates=fb_exc.attempted_candidates,
+                fallback_used=fb_exc.fallback_used,
+                candidate_ref=fb_exc.last_candidate or primary_candidate,
             )
-            raise mapped from r_exc.error
+            raise mapped from fb_exc.error
 
-        opened_stream = retry_outcome.value
-        stream_retries = retry_outcome.retries
+        opened_stream, strip_usage_chunk = stream_fb.value
+        winning_cand = stream_fb.candidate
+        winning_safe_provider = sanitize_provider_label(winning_cand.provider, models_config)
+        stream_retries = stream_fb.retries
+        stream_attempts = stream_fb.attempts
+        stream_attempted_cands = stream_fb.attempted_candidates
+        stream_fallback_used = stream_fb.fallback_used
+        stream_deadline = stream_fb.total_deadline
+        gateway_headers = {
+            "X-GW-Provider": winning_cand.provider,
+            "X-GW-Model": winning_cand.model,
+            "X-GW-Cache": cache_status,
+            **rl_result.headers(),
+        }
 
         if await request.is_disconnected():
             await opened_stream.upstream.aclose()
@@ -738,12 +822,18 @@ async def chat_completions(
                 stream_flag=True,
                 overhead_s=pre_stream_overhead_s,
                 retries_count=stream_retries,
+                attempts_count=stream_attempts,
+                attempted_candidates=stream_attempted_cands,
+                candidate_ref=winning_cand,
             )
 
         async def _on_stream_complete(outcome: StreamOutcome) -> None:
             usage = outcome.usage
             await _refund_reserved(usage.total_tokens)
-            if eligibility.eligible and outcome.completion_response is not None:
+            allow_cache_write = eligibility.eligible and (
+                not stream_fallback_used or settings.cache_fallback_responses
+            )
+            if allow_cache_write and outcome.completion_response is not None:
                 if exact_cache is not None and cache_hash is not None:
                     await exact_cache.set(redis_client, cache_hash, outcome.completion_response)
                 if (
@@ -765,17 +855,18 @@ async def chat_completions(
                     )
 
             cost_usd = pricing_config.compute_cost_usd(
-                candidate.model, usage.prompt_tokens, usage.completion_tokens
+                winning_cand.model, usage.prompt_tokens, usage.completion_tokens
             )
             error_type = outcome.stream_error or (
                 "client_disconnected" if outcome.cancelled else None
             )
             total_s = time.perf_counter() - req_start
             if metrics is not None:
+                metrics.record_attempts(stream_attempts)
                 metrics.record_request(
                     status=200,
                     cache=cache_status,
-                    provider=safe_provider,
+                    provider=winning_safe_provider,
                     model=safe_model,
                     duration_seconds=total_s,
                     overhead_seconds=pre_stream_overhead_s,
@@ -792,7 +883,7 @@ async def chat_completions(
                     metrics.record_timeout(timeout_type=outcome.stream_timeout_kind)
                 if outcome.stream_error:
                     metrics.record_upstream_error(
-                        provider=safe_provider,
+                        provider=winning_safe_provider,
                         error_type=outcome.stream_error_code or outcome.stream_error,
                     )
             _enqueue_request_log(
@@ -800,8 +891,8 @@ async def chat_completions(
                 request=request,
                 api_key=api_key,
                 requested_model=payload.model,
-                resolved_provider=candidate.provider,
-                resolved_model=candidate.model,
+                resolved_provider=winning_cand.provider,
+                resolved_model=winning_cand.model,
                 route_reason=route_reason,
                 cache_status=cache_status,
                 status_code=200,
@@ -813,6 +904,8 @@ async def chat_completions(
                 latency_ms=total_s * 1000.0,
                 ttfb_ms=outcome.ttfb_ms,
                 retries=stream_retries,
+                fallback_used=stream_fallback_used,
+                attempted_candidates=stream_attempted_cands,
                 error_type=error_type,
             )
 
@@ -821,8 +914,8 @@ async def chat_completions(
                 request=request,
                 upstream=opened_stream,
                 messages_payload=raw_messages,
-                provider_name=candidate.provider,
-                model_name=candidate.model,
+                provider_name=winning_cand.provider,
+                model_name=winning_cand.model,
                 on_complete=_on_stream_complete,
                 strip_usage_chunk=strip_usage_chunk,
                 idle_timeout_seconds=retry_cfg.stream_idle_timeout_seconds,
@@ -834,50 +927,77 @@ async def chat_completions(
         )
 
     async def _non_stream_attempt(
-        attempt_timeout: httpx.Timeout, _attempt_remaining: float
+        cand: CandidateConfig,
+        prov: BaseProvider,
+        attempt_timeout: httpx.Timeout,
+        _attempt_remaining: float,
     ) -> dict[str, Any]:
-        return await provider.chat_completion(upstream_payload, timeout=attempt_timeout)
+        cand_payload, _ = _prepare_candidate_payload(cand)
+        return await prov.chat_completion(cand_payload, timeout=attempt_timeout)
 
     pre_upstream_elapsed_s = time.perf_counter() - req_start
     try:
-        ns_outcome = await execute_with_retry(
+        ns_fb = await execute_with_fallback(
             request=request,
-            provider_name=candidate.provider,
-            config=retry_cfg,
+            candidates=candidates,
+            fallback_disabled=fallback_disabled,
+            settings=settings,
+            retry_cfg=retry_cfg,
             budget=retry_budget,
+            provider_builder=_build_candidate_provider,
             attempt_fn=_non_stream_attempt,
+            skip_candidate_fn=skip_candidate_fn,
             clock=retry_clock,
             sleep_fn=retry_sleep,
             rng=retry_rng,
             on_retry=on_retry,
             on_timeout=on_timeout,
             on_budget_exhausted=on_budget_exhausted,
+            on_fallback=on_fallback,
         )
     except ClientDisconnectedError as disc:
         return await _record_disconnect(
             stream_flag=False,
             overhead_s=pre_upstream_elapsed_s,
             retries_count=disc.retries,
+            attempts_count=disc.attempts,
+            attempted_candidates=disc.attempted_candidates,
+            candidate_ref=primary_candidate,
         )
     except asyncio.CancelledError:
         await _refund_reserved(0)
         raise
-    except RetryExecutionError as r_exc:
+    except FallbackExecutionError as fb_exc:
         await _refund_reserved(0)
-        total_s = time.perf_counter() - req_start
-        overhead_s = max(0.0, pre_upstream_elapsed_s)
+        if fb_exc.all_skipped:
+            raise ServiceUnavailableError(
+                "All upstream providers unavailable", code="circuit_open"
+            ) from fb_exc
         mapped = _record_upstream_failure(
-            exc=r_exc.error,
+            exc=fb_exc.error,
             stream_flag=False,
-            overhead_s=overhead_s,
-            retries_count=r_exc.retries,
+            overhead_s=max(0.0, pre_upstream_elapsed_s),
+            retries_count=fb_exc.retries,
+            attempts_count=fb_exc.attempts,
+            attempted_candidates=fb_exc.attempted_candidates,
+            fallback_used=fb_exc.fallback_used,
+            candidate_ref=fb_exc.last_candidate or primary_candidate,
         )
-        raise mapped from r_exc.error
+        raise mapped from fb_exc.error
 
-    result = ns_outcome.value
-    ns_retries = ns_outcome.retries
-    upstream_elapsed = ns_outcome.upstream_elapsed_s
-    if eligibility.eligible:
+    result = ns_fb.value
+    winning_cand = ns_fb.candidate
+    winning_safe_provider = sanitize_provider_label(winning_cand.provider, models_config)
+    ns_retries = ns_fb.retries
+    ns_attempts = ns_fb.attempts
+    ns_attempted_cands = ns_fb.attempted_candidates
+    ns_fallback_used = ns_fb.fallback_used
+    upstream_elapsed = ns_fb.upstream_elapsed_s
+
+    allow_cache_write = eligibility.eligible and (
+        not ns_fallback_used or settings.cache_fallback_responses
+    )
+    if allow_cache_write:
         if exact_cache is not None and cache_hash is not None:
             await exact_cache.set(redis_client, cache_hash, result)
         if (
@@ -906,18 +1026,25 @@ async def chat_completions(
     if reconciled is not None:
         new_remaining, new_reset = reconciled
         rl_result = rl_result.with_tpm_remaining(new_remaining, new_reset)
-        gateway_headers.update(rl_result.headers())
+
+    gateway_headers = {
+        "X-GW-Provider": winning_cand.provider,
+        "X-GW-Model": winning_cand.model,
+        "X-GW-Cache": cache_status,
+        **rl_result.headers(),
+    }
 
     cost_usd = pricing_config.compute_cost_usd(
-        candidate.model, prompt_tokens, completion_tokens
+        winning_cand.model, prompt_tokens, completion_tokens
     )
     total_s = time.perf_counter() - req_start
     overhead_s = max(0.0, total_s - upstream_elapsed)
     if metrics is not None:
+        metrics.record_attempts(ns_attempts)
         metrics.record_request(
             status=200,
             cache=cache_status,
-            provider=safe_provider,
+            provider=winning_safe_provider,
             model=safe_model,
             duration_seconds=total_s,
             overhead_seconds=overhead_s,
@@ -934,8 +1061,8 @@ async def chat_completions(
         request=request,
         api_key=api_key,
         requested_model=payload.model,
-        resolved_provider=candidate.provider,
-        resolved_model=candidate.model,
+        resolved_provider=winning_cand.provider,
+        resolved_model=winning_cand.model,
         route_reason=route_reason,
         cache_status=cache_status,
         status_code=200,
@@ -946,5 +1073,7 @@ async def chat_completions(
         cost_usd=cost_usd,
         latency_ms=total_s * 1000.0,
         retries=ns_retries,
+        fallback_used=ns_fallback_used,
+        attempted_candidates=ns_attempted_cands,
     )
     return JSONResponse(status_code=200, content=result, headers=gateway_headers)

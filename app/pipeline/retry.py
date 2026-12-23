@@ -23,18 +23,29 @@ _DISCONNECT_FALLBACK_INTERVAL_S = 0.25
 class ClientDisconnectedError(Exception):
     """Raised when the downstream client disconnects during an attempt or backoff sleep."""
 
-    def __init__(self, *, retries: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        retries: int = 0,
+        attempts: int = 0,
+        attempted_candidates: int = 1,
+    ) -> None:
         super().__init__("Client disconnected")
         self.retries = retries
+        self.attempts = attempts
+        self.attempted_candidates = attempted_candidates
 
 
 class RetryExecutionError(Exception):
-    """Wraps a terminal `ProviderError` together with the retry count already performed."""
+    """Wraps a terminal `ProviderError` together with retry and attempt counts."""
 
-    def __init__(self, error: ProviderError, *, retries: int = 0) -> None:
+    def __init__(
+        self, error: ProviderError, *, retries: int = 0, attempts: int = 0
+    ) -> None:
         super().__init__(error.message)
         self.error = error
         self.retries = retries
+        self.attempts = attempts
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +69,7 @@ class RetryOutcome[T]:
     value: T
     retries: int
     upstream_elapsed_s: float
+    attempts: int = 1
 
 
 class ProviderRetryBudget:
@@ -224,15 +236,16 @@ async def _sleep_with_disconnect(
     sleep_fn: Callable[[float], Awaitable[None]],
     *,
     retries: int,
+    attempts: int,
 ) -> None:
     if await request.is_disconnected():
-        raise ClientDisconnectedError(retries=retries)
+        raise ClientDisconnectedError(retries=retries, attempts=attempts)
     try:
         await _run_cancellable_with_disconnect(request, sleep_fn(delay_seconds))
     except ClientDisconnectedError as exc:
-        raise ClientDisconnectedError(retries=retries) from exc
+        raise ClientDisconnectedError(retries=retries, attempts=attempts) from exc
     if await request.is_disconnected():
-        raise ClientDisconnectedError(retries=retries)
+        raise ClientDisconnectedError(retries=retries, attempts=attempts)
 
 
 async def execute_with_retry[T](
@@ -243,6 +256,7 @@ async def execute_with_retry[T](
     budget: ProviderRetryBudget,
     attempt_fn: Callable[[httpx.Timeout, float], Awaitable[T]],
     is_stream: bool = False,
+    emit_total_timeout: bool = True,
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     rng: Callable[[], float] = random.random,
@@ -255,14 +269,15 @@ async def execute_with_retry[T](
     start = clock()
     deadline = start + config.total_timeout_seconds
     retries = 0
+    attempts = 0
 
     for attempt in range(config.max_retries + 1):
         if await request.is_disconnected():
-            raise ClientDisconnectedError(retries=retries)
+            raise ClientDisconnectedError(retries=retries, attempts=attempts)
 
         remaining = deadline - clock()
         if remaining <= 0.0:
-            if on_timeout is not None:
+            if emit_total_timeout and on_timeout is not None:
                 on_timeout("total")
             err = ProviderError(
                 f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
@@ -272,9 +287,10 @@ async def execute_with_retry[T](
                 timeout_kind="total",
                 error_reason="timeout",
             )
-            raise RetryExecutionError(err, retries=retries)
+            raise RetryExecutionError(err, retries=retries, attempts=attempts)
 
         attempt_timeout = build_attempt_timeout(config, remaining, is_stream=is_stream)
+        attempts = attempt + 1
         try:
             value = await _run_cancellable_with_disconnect(
                 request,
@@ -284,12 +300,13 @@ async def execute_with_retry[T](
                 value=value,
                 retries=retries,
                 upstream_elapsed_s=max(0.0, clock() - start),
+                attempts=attempts,
             )
         except ClientDisconnectedError as exc:
-            raise ClientDisconnectedError(retries=retries) from exc
+            raise ClientDisconnectedError(retries=retries, attempts=attempts) from exc
         except TimeoutError as exc:
-            # Outer asyncio.wait_for expired on the remaining total request deadline.
-            if on_timeout is not None:
+            # Outer asyncio.wait_for expired on the remaining candidate/total deadline.
+            if emit_total_timeout and on_timeout is not None:
                 on_timeout("total")
             total_err = ProviderError(
                 f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
@@ -299,12 +316,12 @@ async def execute_with_retry[T](
                 timeout_kind="total",
                 error_reason="timeout",
             )
-            raise RetryExecutionError(total_err, retries=retries) from exc
+            raise RetryExecutionError(total_err, retries=retries, attempts=attempts) from exc
         except ProviderError as exc:
             remaining_after = deadline - clock()
             t_kind = exc.timeout_kind
             if not is_stream and t_kind == "ttft":
-                # Non-streaming read timeout is set to remaining_deadline -> total timeout.
+                # Non-streaming read timeout uses remaining candidate/total deadline.
                 t_kind = "total"
             if t_kind is not None:
                 effective_kind = (
@@ -312,7 +329,7 @@ async def execute_with_retry[T](
                     if (t_kind == "total" or remaining_after <= 0.0)
                     else t_kind
                 )
-                if on_timeout is not None:
+                if (effective_kind != "total" or emit_total_timeout) and on_timeout is not None:
                     on_timeout(effective_kind)
                 if effective_kind == "total":
                     deadline_err = ProviderError(
@@ -323,9 +340,11 @@ async def execute_with_retry[T](
                         timeout_kind="total",
                         error_reason="timeout",
                     )
-                    raise RetryExecutionError(deadline_err, retries=retries) from exc
+                    raise RetryExecutionError(
+                        deadline_err, retries=retries, attempts=attempts
+                    ) from exc
             elif exc.retryable and remaining_after <= 0.0:
-                if on_timeout is not None:
+                if emit_total_timeout and on_timeout is not None:
                     on_timeout("total")
                 deadline_err = ProviderError(
                     f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
@@ -335,10 +354,12 @@ async def execute_with_retry[T](
                     timeout_kind="total",
                     error_reason="timeout",
                 )
-                raise RetryExecutionError(deadline_err, retries=retries) from exc
+                raise RetryExecutionError(
+                    deadline_err, retries=retries, attempts=attempts
+                ) from exc
 
             if not exc.retryable or attempt >= config.max_retries:
-                raise RetryExecutionError(exc, retries=retries) from exc
+                raise RetryExecutionError(exc, retries=retries, attempts=attempts) from exc
 
             if not budget.try_consume_retry(provider_name):
                 if on_budget_exhausted is not None:
@@ -348,7 +369,7 @@ async def execute_with_retry[T](
                     provider=provider_name,
                     attempt=attempt + 1,
                 )
-                raise RetryExecutionError(exc, retries=retries) from exc
+                raise RetryExecutionError(exc, retries=retries, attempts=attempts) from exc
 
             delay = compute_backoff_delay(
                 config=config,
@@ -358,7 +379,7 @@ async def execute_with_retry[T](
                 rng=rng,
             )
             if delay is None:
-                if on_timeout is not None:
+                if emit_total_timeout and on_timeout is not None:
                     on_timeout("total")
                 deadline_err = ProviderError(
                     f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
@@ -368,7 +389,9 @@ async def execute_with_retry[T](
                     timeout_kind="total",
                     error_reason="timeout",
                 )
-                raise RetryExecutionError(deadline_err, retries=retries) from exc
+                raise RetryExecutionError(
+                    deadline_err, retries=retries, attempts=attempts
+                ) from exc
 
             retries += 1
             reason = classify_retry_reason(exc)
@@ -382,10 +405,12 @@ async def execute_with_retry[T](
                 delay_seconds=round(delay, 4),
             )
             if delay > 0.0:
-                await _sleep_with_disconnect(request, delay, sleep_fn, retries=retries)
+                await _sleep_with_disconnect(
+                    request, delay, sleep_fn, retries=retries, attempts=attempts
+                )
 
             if deadline - clock() <= 0.0:
-                if on_timeout is not None:
+                if emit_total_timeout and on_timeout is not None:
                     on_timeout("total")
                 deadline_err = ProviderError(
                     f"Total request deadline ({config.total_timeout_seconds}s) exceeded",
@@ -395,6 +420,8 @@ async def execute_with_retry[T](
                     timeout_kind="total",
                     error_reason="timeout",
                 )
-                raise RetryExecutionError(deadline_err, retries=retries) from exc
+                raise RetryExecutionError(
+                    deadline_err, retries=retries, attempts=attempts
+                ) from exc
 
     raise AssertionError("Unreachable retry loop termination")

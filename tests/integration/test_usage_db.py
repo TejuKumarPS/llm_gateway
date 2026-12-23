@@ -207,7 +207,7 @@ async def test_postgres_request_logs_flush_and_admin_usage_report(
                 rows = (
                     await conn.execute(
                         text(
-                            "SELECT ts FROM request_logs "
+                            "SELECT ts, attempted_candidates FROM request_logs "
                             "WHERE api_key_id IN (:k1, :k2) ORDER BY ts ASC"
                         ),
                         {"k1": uuid.UUID(k1["id"]), "k2": uuid.UUID(k2["id"])},
@@ -217,6 +217,7 @@ async def test_postgres_request_logs_flush_and_admin_usage_report(
                 for row in rows:
                     assert row.ts.tzinfo is not None
                     assert row.ts.utcoffset() == timedelta(0)
+                    assert row.attempted_candidates == 1
                 t_first = rows[0].ts
                 t_third = rows[2].ts
         finally:

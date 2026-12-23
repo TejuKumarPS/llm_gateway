@@ -81,6 +81,7 @@ class RequestLogEntry:
     ttfb_ms: float | None
     retries: int = 0
     fallback_used: bool = False
+    attempted_candidates: int | None = None
     error_type: str | None = None
 
     def to_values(self) -> dict[str, object]:
@@ -105,6 +106,7 @@ class RequestLogEntry:
             "ttfb_ms": self.ttfb_ms,
             "retries": self.retries,
             "fallback_used": self.fallback_used,
+            "attempted_candidates": self.attempted_candidates,
             "error_type": self.error_type,
         }
 
@@ -350,6 +352,7 @@ def make_log_entry(
     similarity_score: float | None = None,
     retries: int = 0,
     fallback_used: bool = False,
+    attempted_candidates: int | None = None,
     error_type: str | None = None,
 ) -> RequestLogEntry:
     """Construct a `RequestLogEntry` stamped with current UTC time."""
@@ -373,5 +376,6 @@ def make_log_entry(
         ttfb_ms=ttfb_ms,
         retries=retries,
         fallback_used=fallback_used,
+        attempted_candidates=attempted_candidates,
         error_type=error_type,
     )

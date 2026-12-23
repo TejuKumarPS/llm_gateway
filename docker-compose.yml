@@ -13,10 +13,16 @@ services:
       REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379/0}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me-to-a-random-secret}
       LOG_PROMPTS: ${LOG_PROMPTS:-false}
+      MOCK_BASE_URL: ${MOCK_BASE_URL:-http://mock-llm:8001}
+      MOCK_B_BASE_URL: ${MOCK_B_BASE_URL:-http://mock-llm-b:8002}
     depends_on:
       redis:
         condition: service_healthy
       postgres:
+        condition: service_healthy
+      mock-llm:
+        condition: service_healthy
+      mock-llm-b:
         condition: service_healthy
 
   redis:
@@ -58,6 +64,7 @@ services:
       MOCK_LATENCY_MS: ${MOCK_LATENCY_MS:-0}
       MOCK_TOKEN_DELAY_MS: ${MOCK_TOKEN_DELAY_MS:-0}
       MOCK_ERROR_RATE: ${MOCK_ERROR_RATE:-0.0}
+      MOCK_ERROR_SEQUENCE: ${MOCK_ERROR_SEQUENCE:-}
       MOCK_ERROR_STATUS_CODE: ${MOCK_ERROR_STATUS_CODE:-500}
       MOCK_OUTPUT_TOKENS: ${MOCK_OUTPUT_TOKENS:-32}
     healthcheck:
@@ -67,6 +74,32 @@ services:
           "python",
           "-c",
           "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz')",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  mock-llm-b:
+    build:
+      context: .
+      dockerfile: mock_llm/Dockerfile
+    command: ["uvicorn", "mock_llm.main:app", "--host", "0.0.0.0", "--port", "8002"]
+    ports:
+      - "8002:8002"
+    environment:
+      MOCK_LATENCY_MS: ${MOCK_B_LATENCY_MS:-0}
+      MOCK_TOKEN_DELAY_MS: ${MOCK_B_TOKEN_DELAY_MS:-0}
+      MOCK_ERROR_RATE: ${MOCK_B_ERROR_RATE:-0.0}
+      MOCK_ERROR_SEQUENCE: ${MOCK_B_ERROR_SEQUENCE:-}
+      MOCK_ERROR_STATUS_CODE: ${MOCK_B_ERROR_STATUS_CODE:-500}
+      MOCK_OUTPUT_TOKENS: ${MOCK_B_OUTPUT_TOKENS:-32}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/healthz')",
         ]
       interval: 5s
       timeout: 3s

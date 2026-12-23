@@ -30,6 +30,14 @@ def build_provider(
         return MockProvider(
             base_url=base_url_override or settings.mock_base_url,
             client=client,
+            name="mock",
+        )
+
+    if provider_name == "mock_b":
+        return MockProvider(
+            base_url=base_url_override or settings.mock_b_base_url,
+            client=client,
+            name="mock_b",
         )
 
     if provider_name == "openai":

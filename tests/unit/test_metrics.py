@@ -13,7 +13,13 @@ from prometheus_client.parser import text_string_to_metric_families
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from app.core.auth import AuthenticatedKey, require_api_key
-from app.core.config import Settings
+from app.core.config import (
+    AliasConfig,
+    CandidateConfig,
+    ModelsConfig,
+    ProviderConfig,
+    Settings,
+)
 from app.db.log_writer import (
     DroppedLogsCounter,
     RequestLogWriter,
@@ -102,8 +108,17 @@ async def test_metrics_records_mix_of_success_429_upstream_error_and_bounds_labe
 
     http_client = httpx.AsyncClient(transport=_SwitchTransport())
     fake_redis = _InMemoryBucketRedis(now_ms=1_700_000_000_000)
+    single_mock_models = ModelsConfig(
+        providers={"mock": ProviderConfig(supports_stream_usage=True)},
+        aliases={
+            "fast": AliasConfig(
+                candidates=[CandidateConfig(provider="mock", model="mock-small")]
+            )
+        },
+    )
     app = create_app(
         settings=Settings(_env_file=None, admin_token=admin_token),
+        models_config=single_mock_models,
         http_client=http_client,
         redis_client=fake_redis,  # type: ignore[arg-type]
         log_writer=RequestLogWriter(None),
@@ -420,8 +435,17 @@ async def test_streaming_termination_modes_record_metrics_exactly_once() -> None
         )
 
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    single_mock_models = ModelsConfig(
+        providers={"mock": ProviderConfig(supports_stream_usage=True)},
+        aliases={
+            "fast": AliasConfig(
+                candidates=[CandidateConfig(provider="mock", model="mock-small")]
+            )
+        },
+    )
     app = create_app(
         settings=Settings(_env_file=None, admin_token=admin_token),
+        models_config=single_mock_models,
         http_client=http_client,
         log_writer=RequestLogWriter(None),
     )

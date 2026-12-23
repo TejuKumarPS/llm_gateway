@@ -1,5 +1,6 @@
 """Contract tests verifying compatibility with the official OpenAI Python SDK."""
 
+import asyncio
 import uuid
 from typing import Any
 
@@ -337,12 +338,19 @@ async def test_sdk_upstream_502_and_504_errors() -> None:
     )
     failing_client, failing_http = _make_sdk_client(failing_app)
 
-    # 504: upstream timeout
-    def timeout_handler(_request: httpx.Request) -> httpx.Response:
+    # 504: total request deadline exceeded on slow upstream timeout
+    async def timeout_handler(_request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.08)
         raise httpx.ReadTimeout("upstream timed out")
 
     timeout_app, timeout_upstream, _ = _make_contract_gateway(
-        upstream_transport=httpx.MockTransport(timeout_handler)
+        gateway_settings=Settings(
+            _env_file=None,
+            upstream_total_timeout_seconds=0.04,
+            upstream_candidate_timeout_seconds=0.04,
+            upstream_max_retries=0,
+        ),
+        upstream_transport=httpx.MockTransport(timeout_handler),
     )
     timeout_client, timeout_http = _make_sdk_client(timeout_app)
 

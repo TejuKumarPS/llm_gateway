@@ -18,6 +18,7 @@ from app.api.metrics import router as metrics_router
 from app.api.models import router as models_router
 from app.core.config import (
     DEFAULT_ADMIN_TOKEN_PLACEHOLDER,
+    CandidateConfig,
     ModelsConfig,
     PricingConfig,
     Settings,
@@ -33,6 +34,7 @@ from app.db.log_writer import DroppedLogsCounter, RequestLogWriter, _MonotonicCo
 from app.db.session import create_db_engine_and_sessionmaker
 from app.metrics import GatewayMetrics
 from app.pipeline.cache import ExactCache
+from app.pipeline.fallback import should_skip_candidate as default_should_skip_candidate
 from app.pipeline.ratelimit import FailOpenCounter, RPMRateLimiter
 from app.pipeline.retry import ProviderRetryBudget
 from app.pipeline.semantic_cache import (
@@ -59,6 +61,7 @@ def create_app(
     retry_sleep: Callable[[float], Awaitable[None]] | None = None,
     retry_rng: Callable[[], float] | None = None,
     db_backoff: DatabaseBackoff | None = None,
+    should_skip_candidate: Callable[[CandidateConfig], bool] | None = None,
 ) -> FastAPI:
     """Build and return the configured FastAPI application."""
     resolved_settings = settings or Settings()
@@ -205,6 +208,9 @@ def create_app(
         window_seconds=resolved_settings.upstream_retry_budget_window_seconds,
         min_allowance=resolved_settings.upstream_retry_budget_min_allowance,
         clock=resolved_retry_clock,
+    )
+    application.state.should_skip_candidate = (
+        should_skip_candidate or default_should_skip_candidate
     )
     if semantic_cache is not None:
         resolved_semantic_cache = semantic_cache

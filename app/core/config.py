@@ -46,6 +46,7 @@ class Settings(BaseSettings):
 
     # Provider credentials & base URLs
     mock_base_url: str = "http://mock-llm:8001"
+    mock_b_base_url: str = "http://mock-llm-b:8002"
     provider_openai_api_key: str | None = Field(default=None, repr=False)
     provider_openai_base_url: str = "https://api.openai.com/v1"
     provider_groq_api_key: str | None = Field(default=None, repr=False)
@@ -78,12 +79,15 @@ class Settings(BaseSettings):
     cache_max_entries: int = Field(default=10_000, ge=1)
     cache_max_entry_bytes: int = Field(default=524_288, ge=1)
     cache_stream_chunk_delay_ms: float = Field(default=0.0, ge=0.0)
+    cache_fallback_responses: bool = False
 
-    # Timeouts, retries & retry budget (FR-6.1 / S17)
+    # Timeouts, retries, fallbacks & retry budget (FR-6.1 / S17 / S18)
     upstream_connect_timeout_seconds: float = Field(default=3.0, gt=0.0)
     upstream_ttft_timeout_seconds: float = Field(default=15.0, gt=0.0)
     upstream_stream_idle_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    upstream_candidate_timeout_seconds: float = Field(default=25.0, gt=0.0)
     upstream_total_timeout_seconds: float = Field(default=60.0, gt=0.0)
+    max_total_attempts: int = Field(default=4, ge=1)
     upstream_max_retries: int = Field(default=2, ge=0)
     upstream_retry_base_delay_seconds: float = Field(default=0.25, ge=0.0)
     upstream_retry_max_delay_seconds: float = Field(default=5.0, gt=0.0)
