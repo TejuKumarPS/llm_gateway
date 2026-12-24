@@ -104,6 +104,16 @@ python -m bench.threshold_sweep --evaluate-labels bench/scratch/semantic_candida
 
 See [docs/decisions.md](docs/decisions.md) for architecture and design trade-offs.
 
+Run the Week 4 outage & circuit-breaker benchmark (`Scenarios A/B/C` x `Configs 1/2/3` at concurrency `5` and `20`, `3 s` candidate timeout across `3` runs x `20 s`, plus a separate `25 s` default-timeout run on `Scenario C + Config 3`):
+
+```bash
+python -m bench.outage_benchmark
+# Print manual compose env commands without auto-recreating containers:
+python -m bench.outage_benchmark --print-manual-steps
+```
+
+Results are saved to [bench/results/outage_benchmark.json](bench/results/outage_benchmark.json) and [bench/results/outage_benchmark.md](bench/results/outage_benchmark.md). Under hanging primary traffic (`Scenario C`), fallback-only (`Config 2`) recovers `100.00%` availability but stalls every request (`p50 = 3021.984 ms` at `c=5`, `3038.534 ms` at `c=20`), whereas adding the circuit breaker (`Config 3`) opens in `3.223 s` (`c=5`) / `3.132 s` (`c=20`) and cuts steady-state median latency to `58.471 ms` (`c=5`) / `233.480 ms` (`c=20`). At the default `25 s` candidate timeout (`c=20`, `45 s` run), the initial `20` in-flight requests wait `~25.5 s`, open the circuit at `25.533 s`, and reach `p50 = 231.730 ms` (`p99 = 25470.045 ms`). Under `30%` fast `500`s (`Scenario A`), fallback-only already reaches `100.00%` (`p50 = 63.328 ms` at `c=5`), while the breaker trims `p95` (`287.728 -> 89.546 ms`) at a small `p50` check cost (`+2.0 ms` at `c=5`, `+18.6 ms` at `c=20`) while taking the remaining `70%` healthy primary capacity offline for `30 s` once a stochastic burst trips the breaker.
+
 ## Project structure
 
 ```
