@@ -1,1 +1,26 @@
-# Placeholder – routing rules will be defined here in later steps.
+# Rule-based routing rules for routed model aliases (for example `auto`).
+# Rules are evaluated in strict order; the first matching rule selects `strong`.
+
+version: 1
+default_tier: cheap
+
+thresholds:
+  prompt_tokens_gt: 500
+  turns_gt: 6
+
+code:
+  fences:
+    - "```"
+  keywords:
+    - def
+    - class
+    - SELECT
+    - function
+
+reasoning:
+  keywords:
+    - prove
+    - step by step
+    - analyze
+    - compare
+    - derive

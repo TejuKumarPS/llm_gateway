@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from redis.asyncio import Redis
 
 from app.core.auth import AuthenticatedKey, require_api_key
-from app.core.config import CandidateConfig, ModelsConfig, PricingConfig, Settings
+from app.core.config import CandidateConfig, ModelsConfig, PricingConfig, RoutingConfig, Settings
 from app.core.errors import (
     BadRequestError,
     GatewayError,
@@ -30,7 +30,12 @@ from app.core.errors import (
 )
 from app.core.tokens import count_text_tokens, estimate_messages_tokens
 from app.db.log_writer import RequestLogWriter, make_log_entry
-from app.metrics import GatewayMetrics, sanitize_model_label, sanitize_provider_label
+from app.metrics import (
+    GatewayMetrics,
+    sanitize_model_label,
+    sanitize_provider_label,
+    sanitize_tier_label,
+)
 from app.pipeline.cache import (
     ExactCache,
     build_exact_cache_hash,
@@ -50,6 +55,7 @@ from app.pipeline.retry import (
     ProviderRetryBudget,
     RetryConfig,
 )
+from app.pipeline.router import resolve_route
 from app.pipeline.semantic_cache import (
     SemanticCache,
     build_semantic_context_hash,
@@ -87,33 +93,6 @@ class ChatCompletionRequest(BaseModel):
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=1)
     stream: bool = False
-
-
-def _resolve_candidates(
-    alias_name: str, models_config: ModelsConfig
-) -> tuple[list[CandidateConfig], str]:
-    """Resolve a requested model alias to `(ordered_candidates, route_reason)`."""
-    alias = models_config.get_alias(alias_name)
-    if alias is None:
-        raise BadRequestError(
-            f"Unknown model alias '{alias_name}'",
-            code="model_not_found",
-            param="model",
-        )
-
-    if alias.candidates:
-        return list(alias.candidates), "direct"
-
-    # Simple default for routed aliases (e.g. `auto`) until rule-based routing lands in S21.
-    target_alias_name = alias.tiers.get("cheap") or next(iter(alias.tiers.values()))
-    target_alias = models_config.get_alias(target_alias_name)
-    if target_alias is None or not target_alias.candidates:
-        raise BadRequestError(
-            f"Alias '{alias_name}' tier '{target_alias_name}' has no candidates",
-            code="invalid_model_config",
-            param="model",
-        )
-    return list(target_alias.candidates), f"{alias_name}:default_{target_alias_name}"
 
 
 async def _parse_chat_request(
@@ -258,6 +237,9 @@ async def chat_completions(
     pricing_config: PricingConfig = getattr(
         request.app.state, "pricing_config", None
     ) or PricingConfig()
+    routing_config: RoutingConfig = getattr(
+        request.app.state, "routing_config", None
+    ) or RoutingConfig()
     http_client: httpx.AsyncClient = request.app.state.http_client
     redis_client: Redis | None = getattr(request.app.state, "redis_client", None)
     rate_limiter: RPMRateLimiter = getattr(request.app.state, "rate_limiter", None) or (
@@ -360,7 +342,22 @@ async def chat_completions(
             )
 
     try:
-        candidates, route_reason = _resolve_candidates(payload.model, models_config)
+        route_res = resolve_route(
+            requested_model=payload.model,
+            route_override=request.headers.get("x-gw-route"),
+            messages=raw_messages,
+            estimated_prompt_tokens=prompt_estimate,
+            models_config=models_config,
+            routing_config=routing_config,
+        )
+        candidates = route_res.candidates
+        routed_alias = route_res.routed_alias
+        route_reason = route_res.reason
+        if route_res.routed_by_router and metrics is not None:
+            metrics.record_routed(
+                tier=sanitize_tier_label(route_res.tier, models_config),
+                reason=route_reason,
+            )
         primary_candidate = candidates[0]
     except GatewayError as exc:
         await _refund_reserved(0)
@@ -440,6 +437,7 @@ async def chat_completions(
             "X-GW-Provider": "cache",
             "X-GW-Model": str(cached_response.get("model") or primary_candidate.model),
             "X-GW-Cache": hit_status,
+            "X-GW-Route-Reason": route_reason,
             **effective_rl.headers(),
         }
         if similarity_score is not None:
@@ -506,7 +504,7 @@ async def chat_completions(
         if exact_cache is not None:
             cache_hash = build_exact_cache_hash(
                 cache_namespace=api_key.cache_namespace,
-                model_alias=payload.model,
+                model_alias=routed_alias,
                 messages=raw_messages,
                 raw_payload=raw_request_payload,
             )
@@ -525,7 +523,7 @@ async def chat_completions(
                 sem_res = await semantic_cache.lookup(
                     redis_client,
                     namespace=api_key.cache_namespace,
-                    model_alias=payload.model,
+                    model_alias=routed_alias,
                     context_hash=sem_context_hash,
                     params_hash=sem_params_hash,
                     last_user_text=last_user_text,
@@ -872,6 +870,7 @@ async def chat_completions(
             "X-GW-Provider": winning_cand.provider,
             "X-GW-Model": winning_cand.model,
             "X-GW-Cache": cache_status,
+            "X-GW-Route-Reason": route_reason,
             **rl_result.headers(),
         }
 
@@ -928,7 +927,7 @@ async def chat_completions(
                     await semantic_cache.store(
                         redis_client,
                         namespace=api_key.cache_namespace,
-                        model_alias=payload.model,
+                        model_alias=routed_alias,
                         context_hash=sem_context_hash,
                         params_hash=sem_params_hash,
                         last_user_text=last_user_text,
@@ -1095,7 +1094,7 @@ async def chat_completions(
             await semantic_cache.store(
                 redis_client,
                 namespace=api_key.cache_namespace,
-                model_alias=payload.model,
+                model_alias=routed_alias,
                 context_hash=sem_context_hash,
                 params_hash=sem_params_hash,
                 last_user_text=last_user_text,
@@ -1116,6 +1115,7 @@ async def chat_completions(
         "X-GW-Provider": winning_cand.provider,
         "X-GW-Model": winning_cand.model,
         "X-GW-Cache": cache_status,
+        "X-GW-Route-Reason": route_reason,
         **rl_result.headers(),
     }
 

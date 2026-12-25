@@ -7,6 +7,7 @@ import structlog
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
 from app.core.config import ModelsConfig
+from app.pipeline.router import ROUTE_REASONS
 from app.pipeline.semantic_guard import GUARD_REJECTION_REASONS
 
 logger = structlog.get_logger(__name__)
@@ -108,6 +109,18 @@ def sanitize_cache_label(cache_status: str | None) -> str:
     if cache_status in _KNOWN_CACHE_STATUSES:
         return cache_status
     return "BYPASS"
+
+
+def sanitize_tier_label(tier: str | None, models_config: ModelsConfig) -> str:
+    """Restrict `tier` label to configured tier names/aliases or `'unknown'`."""
+    if not tier:
+        return "unknown"
+    known_tiers: set[str] = {"cheap", "strong"}
+    for alias in models_config.aliases.values():
+        known_tiers.update(alias.tiers.keys())
+    if tier in known_tiers or tier in models_config.aliases:
+        return tier
+    return "unknown"
 
 
 @contextmanager
@@ -265,6 +278,12 @@ class GatewayMetrics:
             "gw_db_backoff_skipped_total",
             "Total uncached database lookups short-circuited during active DB failure backoff.",
             labelnames=("component",),
+            registry=self.registry,
+        )
+        self.routed_total = Counter(
+            "gw_routed_total",
+            "Total routed requests by tier and bounded routing reason.",
+            labelnames=("tier", "reason"),
             registry=self.registry,
         )
 
@@ -443,3 +462,9 @@ class GatewayMetrics:
         if amount > 0:
             with _safe_record("gw_circuit_redis_errors_total"):
                 self.circuit_redis_errors_total.inc(amount)
+
+    def record_routed(self, *, tier: str, reason: str) -> None:
+        """Increment `gw_routed_total` with bounded tier and route reason labels."""
+        bounded_reason = reason if reason in ROUTE_REASONS else "default"
+        with _safe_record("gw_routed_total"):
+            self.routed_total.labels(tier=tier, reason=bounded_reason).inc()

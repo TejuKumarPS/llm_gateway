@@ -21,9 +21,11 @@ from app.core.config import (
     CandidateConfig,
     ModelsConfig,
     PricingConfig,
+    RoutingConfig,
     Settings,
     load_models_config,
     load_pricing_config,
+    load_routing_config,
 )
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging, get_logger
@@ -49,6 +51,7 @@ def create_app(
     settings: Settings | None = None,
     models_config: ModelsConfig | None = None,
     pricing_config: PricingConfig | None = None,
+    routing_config: RoutingConfig | None = None,
     http_client: httpx.AsyncClient | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     redis_client: Redis | None = None,
@@ -86,6 +89,11 @@ def create_app(
         pricing_config
         if pricing_config is not None
         else load_pricing_config(resolved_settings.pricing_config_path)
+    )
+    resolved_routing = (
+        routing_config
+        if routing_config is not None
+        else load_routing_config(resolved_settings.routing_config_path)
     )
 
     @asynccontextmanager
@@ -192,6 +200,7 @@ def create_app(
     application.state.settings = resolved_settings
     application.state.models_config = resolved_models
     application.state.pricing_config = resolved_pricing
+    application.state.routing_config = resolved_routing
     application.state.metrics = resolved_metrics
     application.state.redis_backoff = redis_backoff
     application.state.db_backoff = resolved_db_backoff

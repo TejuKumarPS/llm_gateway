@@ -108,6 +108,7 @@ class Settings(BaseSettings):
     # Config paths
     models_config_path: Path = Path("config/models.yaml")
     pricing_config_path: Path = Path("config/pricing.yaml")
+    routing_config_path: Path = Path("config/routing.yaml")
 
 
 class ProviderConfig(BaseModel):
@@ -207,6 +208,36 @@ class PricingConfig(BaseModel):
         return ((prompt_cost + completion_cost) / _ONE_MILLION).quantize(Decimal("0.0000000001"))
 
 
+class RoutingThresholdsConfig(BaseModel):
+    """Numeric thresholds evaluated by the rule-based router (`config/routing.yaml`)."""
+
+    prompt_tokens_gt: int = Field(default=500, ge=0)
+    turns_gt: int = Field(default=6, ge=0)
+
+
+class CodeRuleConfig(BaseModel):
+    """Code fences and keyword triggers loaded from `config/routing.yaml`."""
+
+    fences: list[str] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+
+
+class ReasoningRuleConfig(BaseModel):
+    """Reasoning keyword triggers loaded from `config/routing.yaml`."""
+
+    keywords: list[str] = Field(default_factory=list)
+
+
+class RoutingConfig(BaseModel):
+    """Validated representation of `config/routing.yaml`."""
+
+    version: int = 1
+    default_tier: str = Field(default="cheap", min_length=1)
+    thresholds: RoutingThresholdsConfig = Field(default_factory=RoutingThresholdsConfig)
+    code: CodeRuleConfig = Field(default_factory=CodeRuleConfig)
+    reasoning: ReasoningRuleConfig = Field(default_factory=ReasoningRuleConfig)
+
+
 def _load_yaml_mapping(path: Path | str, label: str) -> dict[str, Any]:
     config_path = Path(path)
     if not config_path.exists():
@@ -230,3 +261,8 @@ def load_models_config(path: Path | str) -> ModelsConfig:
 def load_pricing_config(path: Path | str) -> PricingConfig:
     """Load and validate model token pricing from a YAML file."""
     return PricingConfig.model_validate(_load_yaml_mapping(path, "Pricing"))
+
+
+def load_routing_config(path: Path | str) -> RoutingConfig:
+    """Load and validate rule-based routing rules from a YAML file."""
+    return RoutingConfig.model_validate(_load_yaml_mapping(path, "Routing"))
