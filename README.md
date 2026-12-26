@@ -102,7 +102,17 @@ python -m bench.threshold_sweep --evaluate-labels bench/scratch/semantic_candida
 - **Eight guard misses (`7` at `>= 0.92`, `1` at `< 0.92`):** Uncaught `incorrect` pairs fall into five blind spots — **units** (`10 mg` vs `10 g`, `10 ms` vs `10 s`), **date order** (`03/04/2025` vs `04/03/2025`), **implicit opposites** (`rely on` vs `avoid`, `rarely` vs `frequently`, `most` vs `least`), **swapped subjects** (`dog chases a cat` vs `cat chases a dog`), and **double negation** (`... do not?` vs `... do not not?`).
 - **No tuning without a held-out set:** Do **not** tune `SemanticGuard` rules against these `250` labelled pairs; expanding heuristics to pass inspected misses requires a separate held-out test set.
 
-See [docs/decisions.md](docs/decisions.md) for architecture and design trade-offs.
+## Observability (Prometheus & Grafana)
+
+`docker compose up` starts pinned `prometheus` (`prom/prometheus:v2.55.1`, bound to `127.0.0.1:9090`) and `grafana` (`grafana/grafana:11.3.0`, bound to `127.0.0.1:3000`) alongside the gateway:
+
+- **Prometheus scrape & alert rules:** Scrapes `gateway:8000/metrics` every `5 s` using `ADMIN_TOKEN` written to `/tmp/gw_admin_token` at container startup (`credentials_file`, never committed in YAML; see [deploy/prometheus/prometheus.yml](deploy/prometheus/prometheus.yml)). Evaluates alert rules in [deploy/prometheus/alerts.yml](deploy/prometheus/alerts.yml) (`GatewayCircuitOpen` > 1 min, `GatewayFallbackMisconfig4xx` on `401`/`403`/`404`, `GatewayDroppedLogs` > 0, `GatewayHigh5xxRate` > 5%). Validate locally with:
+  ```bash
+  docker run --rm -v "${PWD}/deploy/prometheus:/etc/prometheus:ro" --entrypoint /bin/sh prom/prometheus:v2.55.1 \
+    -c "touch /tmp/gw_admin_token && promtool check config /etc/prometheus/prometheus.yml && promtool check rules /etc/prometheus/alerts.yml"
+  ```
+- **Opening Grafana:** Visit [http://127.0.0.1:3000](http://127.0.0.1:3000) (anonymous access is disabled) and sign in with `GF_SECURITY_ADMIN_USER` (default `admin`) and `GF_SECURITY_ADMIN_PASSWORD` from `.env` (`.env.example` provides a placeholder).
+- **Provisioned dashboard:** Automatically loaded into folder **LLM Gateway** -> **LLM Gateway Overview** from [deploy/grafana/dashboards/llm_gateway.json](deploy/grafana/dashboards/llm_gateway.json) via [deploy/grafana/provisioning/](deploy/grafana/provisioning/).
 
 Run the Week 4 outage & circuit-breaker benchmark (`Scenarios A/B/C` x `Configs 1/2/3` at concurrency `5` and `20`, `3 s` candidate timeout across `3` runs x `20 s`, plus a separate `25 s` default-timeout run on `Scenario C + Config 3`):
 
@@ -125,6 +135,7 @@ app/           # FastAPI gateway service
   db/          # SQLAlchemy models, session, Alembic migrations
 mock_llm/      # Standalone mock LLM provider service
 config/        # models.yaml, routing.yaml, pricing.yaml
+deploy/        # Prometheus scrape/alert rules and Grafana provisioning/dashboards
 bench/         # Benchmark and load-test tooling, results
 tests/         # Unit, integration and contract tests
 docs/          # Spec, architecture, decisions log

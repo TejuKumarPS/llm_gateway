@@ -1,0 +1,346 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "title": "Requests/s by status",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (rate(gw_requests_total[1m]))",
+          "legendFormat": "HTTP {{status}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Request duration (p50 / p95 / p99)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "fieldConfig": {
+        "defaults": { "unit": "s" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(gw_request_duration_seconds_bucket[1m])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(gw_request_duration_seconds_bucket[1m])))",
+          "legendFormat": "p95"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(gw_request_duration_seconds_bucket[1m])))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Cache hit ratio (HIT-EXACT, HIT-SEMANTIC, MISS, BYPASS)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "fieldConfig": {
+        "defaults": { "unit": "percentunit", "min": 0, "max": 1 },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (cache) (rate(gw_requests_total{cache=~\"HIT-EXACT|HIT-SEMANTIC|MISS|BYPASS\"}[1m])) / ignoring(cache) group_left() clamp_min(sum(rate(gw_requests_total[1m])), 1e-9)",
+          "legendFormat": "{{cache}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(gw_requests_total{cache=~\"HIT-EXACT|HIT-SEMANTIC\"}[1m])) / clamp_min(sum(rate(gw_requests_total[1m])), 1e-9)",
+          "legendFormat": "Total cache hit ratio"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Gateway overhead (p50 / p95)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "fieldConfig": {
+        "defaults": { "unit": "s" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(gw_overhead_seconds_bucket[1m])))",
+          "legendFormat": "overhead p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(gw_overhead_seconds_bucket[1m])))",
+          "legendFormat": "overhead p95"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Tokens/s and cost/s",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": "^cost/s.*" },
+            "properties": [
+              { "id": "custom.axisPlacement", "value": "right" },
+              { "id": "unit", "value": "currencyUSD" }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (direction, model) (rate(gw_tokens_total[1m]))",
+          "legendFormat": "tokens/s {{direction}} {{model}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (model) (rate(gw_cost_usd_total[1m]))",
+          "legendFormat": "cost/s {{model}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "429 rate",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (rate(gw_rate_limited_total[1m]))",
+          "legendFormat": "limited ({{reason}})"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(gw_requests_total{status=\"429\"}[1m]))",
+          "legendFormat": "HTTP 429 total"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Upstream errors by type",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, type) (rate(gw_upstream_errors_total[1m]))",
+          "legendFormat": "{{provider}} {{type}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Retries and retry budget exhausted",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, reason) (rate(gw_retries_total[1m]))",
+          "legendFormat": "retry {{provider}} ({{reason}})"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (provider) (rate(gw_retry_budget_exhausted_total[1m]))",
+          "legendFormat": "budget exhausted {{provider}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Fallbacks by reason (401/403/404 highlighted)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps" },
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": ".*AUTH/CONFIG (401|403|404).*" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } },
+              { "id": "custom.lineWidth", "value": 3 }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (from_provider, to_provider, reason) (rate(gw_fallbacks_total{reason!~\"401|403|404\"}[1m]))",
+          "legendFormat": "{{from_provider}} -> {{to_provider}} ({{reason}})"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (from_provider, to_provider, reason) (rate(gw_fallbacks_total{reason=~\"401|403|404\"}[1m]))",
+          "legendFormat": "AUTH/CONFIG {{reason}}: {{from_provider}} -> {{to_provider}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Circuit state per provider and model",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 2,
+          "decimals": 0,
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "closed", "color": "green" },
+                "1": { "text": "half_open", "color": "yellow" },
+                "2": { "text": "open", "color": "red" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "gw_circuit_state",
+          "legendFormat": "{{provider}}/{{model}}"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Circuit transitions and skips",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, model, from_state, to_state) (rate(gw_circuit_transitions_total[1m]))",
+          "legendFormat": "transition {{provider}}/{{model}} {{from_state}}->{{to_state}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (provider, model) (rate(gw_circuit_skipped_total[1m]))",
+          "legendFormat": "skipped {{provider}}/{{model}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Log writer dropped and failed writes",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 40 },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(gw_log_dropped_total[1m])",
+          "legendFormat": "dropped logs/s"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(gw_log_write_failed_total[1m])",
+          "legendFormat": "failed log writes/s"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Routed requests by tier",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 48 },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps" },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (tier, reason) (rate(gw_routed_total[1m]))",
+          "legendFormat": "{{tier}} ({{reason}})"
+        }
+      ]
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "style": "dark",
+  "tags": ["llm-gateway", "observability"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "timezone": "utc",
+  "title": "LLM Gateway Overview",
+  "uid": "llm-gateway-overview",
+  "version": 1
+}
